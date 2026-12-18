@@ -430,11 +430,15 @@ func targetsShellProfile(command string) bool {
 	return false
 }
 
-func (c *Classifier) actionPathRisk(action core.Action) core.RiskLevel {
-	paths := action.Paths
-	if len(paths) == 0 && action.Path != "" {
-		paths = []string{action.Path}
+func actionPaths(action core.Action) []string {
+	if action.Path == "" {
+		return action.Paths
 	}
+	return append([]string{action.Path}, action.Paths...)
+}
+
+func (c *Classifier) actionPathRisk(action core.Action) core.RiskLevel {
+	paths := actionPaths(action)
 	level := core.RiskLow
 	for _, path := range paths {
 		pathLevel := c.pathRisk(path)
@@ -446,10 +450,7 @@ func (c *Classifier) actionPathRisk(action core.Action) core.RiskLevel {
 }
 
 func (c *Classifier) actionTouchesSystemPath(action core.Action) bool {
-	paths := action.Paths
-	if len(paths) == 0 && action.Path != "" {
-		paths = []string{action.Path}
-	}
+	paths := actionPaths(action)
 	for _, path := range paths {
 		if c.touchesSystemPath(path) {
 			return true

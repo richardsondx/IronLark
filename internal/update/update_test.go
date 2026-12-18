@@ -65,3 +65,20 @@ func TestReplaceExecutable(t *testing.T) {
 		t.Fatalf("unexpected target content %q", string(data))
 	}
 }
+
+func TestVerifyArchive(t *testing.T) {
+	dir := t.TempDir()
+	archive, manifest := filepath.Join(dir, "asset.tar.gz"), filepath.Join(dir, "checksums.txt")
+	if err := os.WriteFile(archive, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const entry = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  asset.tar.gz\n"
+	for _, text := range []string{entry, "", entry + entry, "0  asset.tar.gz\n", entry[:len(entry)-1] + ".bak"} {
+		if err := os.WriteFile(manifest, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyArchive(archive, manifest); (err == nil) != (text == entry) {
+			t.Fatalf("manifest %q: %v", text, err)
+		}
+	}
+}

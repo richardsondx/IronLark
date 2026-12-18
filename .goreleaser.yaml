@@ -1,8 +1,9 @@
+version: 2
 project_name: lark
 
 before:
   hooks:
-    - go mod tidy
+    - go vet ./...
     - go test ./...
 
 builds:
@@ -31,6 +32,8 @@ archives:
     files:
       - README.md
       - install.sh
+      - LICENSE
+      - docs/brand/*
 
 checksum:
   name_template: checksums.txt

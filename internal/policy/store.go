@@ -246,8 +246,31 @@ func matchesRule(rule Rule, action core.Action) bool {
 		}
 		return strings.HasPrefix(normalized, rule.Value)
 	case RulePathPrefix:
-		target := normalizePath(firstNonEmpty(action.Path, firstPath(action.Paths)))
-		return strings.HasPrefix(target, rule.Value)
+		switch action.Type {
+		case core.ActionReadFiles, core.ActionEditFile, core.ActionWriteFile, core.ActionListDir, core.ActionSearchFiles, core.ActionSemanticSearch:
+		default:
+			return false
+		}
+		// Legacy relative allows cannot be tied to the original working directory.
+		if rule.Decision == DecisionAllow && !filepath.IsAbs(rule.Value) {
+			return false
+		}
+		root := normalizePath(rule.Value)
+		paths := actionPaths(action)
+		if root == "" || len(paths) == 0 {
+			return false
+		}
+		for _, path := range paths {
+			target := normalizePath(path)
+			inside := target == root || strings.HasPrefix(target, strings.TrimSuffix(root, "/")+"/")
+			if rule.Decision == DecisionDeny && inside {
+				return true
+			}
+			if rule.Decision == DecisionAllow && !inside {
+				return false
+			}
+		}
+		return rule.Decision == DecisionAllow
 	default:
 		return false
 	}
@@ -278,7 +301,15 @@ func normalizeCommand(command string) string {
 }
 
 func normalizePath(path string) string {
-	return strings.TrimSpace(path)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	return absolute
 }
 
 func firstNonEmpty(values ...string) string {

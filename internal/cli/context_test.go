@@ -184,7 +184,7 @@ func TestPolicyCommands(t *testing.T) {
 	if !strings.Contains(listOutput, "auto-accept <= MEDIUM") {
 		t.Fatalf("expected auto accept threshold in list output, got %q", listOutput)
 	}
-	if !strings.Contains(listOutput, "systemctl status") {
+	if !strings.Contains(listOutput, "exact_command") || strings.Contains(listOutput, "systemctl status") {
 		t.Fatalf("expected policy rule in list output, got %q", listOutput)
 	}
 

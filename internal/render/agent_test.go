@@ -1373,3 +1373,18 @@ func TestSplitEscapePaste(t *testing.T) {
 		t.Fatalf("%+v %v", key, err)
 	}
 }
+
+func TestStatusDoesNotRepeatActionOutput(t *testing.T) {
+	r := newNarratedTestAgentRenderer()
+	r.Narrate(core.NarrativeEvent{StatusOnly: true, Phase: "Reading", Text: "redundant narration"})
+	a := core.Action{Type: core.ActionRunShell, ID: "demo", Command: "cat demo.conf"}
+	r.ActionProgress(a)
+	r.StreamActionOutput(a, core.ActionOutputChunk{Stream: core.ActionOutputStdout, Text: "PORT=3000"})
+	r.Result(core.ActionResult{Action: a, Stdout: "PORT=3000\n", Summary: "PORT=3000"})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	text := strings.Join(r.transcript, "\n")
+	if strings.Count(text, "PORT=3000") != 1 || strings.Contains(text, "redundant narration") {
+		t.Fatal(text)
+	}
+}

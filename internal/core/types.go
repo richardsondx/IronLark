@@ -75,10 +75,10 @@ const (
 	ActionFinish         ActionType = "finish"
 
 	// Backward-compatible aliases for older prompts and persisted sessions.
-	ActionRun      = ActionRunShell
-	ActionReadFile = ActionReadFiles
-	ActionGrep     = ActionSearchFiles
-	ActionPatch    = ActionEditFile
+	ActionRun                 = ActionRunShell
+	ActionReadFile            = ActionReadFiles
+	ActionGrep                = ActionSearchFiles
+	ActionPatch               = ActionEditFile
 	ActionWatch    ActionType = "watch"
 	ActionRecover  ActionType = "recover"
 )
@@ -255,15 +255,16 @@ const (
 )
 
 type NarrativeEvent struct {
-	ID        string          `json:"id,omitempty"`
-	Kind      NarrativeKind   `json:"kind"`
-	Phase     string          `json:"phase,omitempty"`
-	Text      string          `json:"text"`
-	ActionID  string          `json:"action_id,omitempty"`
-	Target    string          `json:"target,omitempty"`
-	Status    NarrativeStatus `json:"status,omitempty"`
-	Details   []string        `json:"details,omitempty"`
-	Timestamp time.Time       `json:"timestamp,omitempty"`
+	StatusOnly bool            `json:"-"`
+	ID         string          `json:"id,omitempty"`
+	Kind       NarrativeKind   `json:"kind"`
+	Phase      string          `json:"phase,omitempty"`
+	Text       string          `json:"text"`
+	ActionID   string          `json:"action_id,omitempty"`
+	Target     string          `json:"target,omitempty"`
+	Status     NarrativeStatus `json:"status,omitempty"`
+	Details    []string        `json:"details,omitempty"`
+	Timestamp  time.Time       `json:"timestamp,omitempty"`
 }
 
 type ActionOutputStream string

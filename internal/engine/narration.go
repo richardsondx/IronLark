@@ -60,12 +60,19 @@ func (n *turnNarrator) event(kind core.NarrativeKind, phase, text, actionID, tar
 	}
 }
 
+// A phase already represented by a spinner, command or result should
+// update live status without filling scrollback with generic narration.
+func statusOnly(event core.NarrativeEvent) core.NarrativeEvent {
+	event.StatusOnly = true
+	return event
+}
+
 func (n *turnNarrator) turnStarted() core.NarrativeEvent {
-	return n.event(core.NarrativeTurnStarted, "Understanding the task", n.pick([]string{
+	return statusOnly(n.event(core.NarrativeTurnStarted, "Understanding the task", n.pick([]string{
 		"Let me inspect the current context before I commit to a next step.",
 		"I’m taking a quick look at the current context before I move.",
 		"I want one fast pass over the context before I take the next step.",
-	}), "", "", core.NarrativeRunning)
+	}), "", "", core.NarrativeRunning))
 }
 
 func (n *turnNarrator) contextShift() core.NarrativeEvent {
@@ -95,7 +102,7 @@ func (n *turnNarrator) intent(response core.LLMResponse) core.NarrativeEvent {
 			"The next step is clear enough to execute safely.",
 		})
 	}
-	return n.event(core.NarrativeIntent, "Framing the next step", text, firstActionID(response.Actions), target, core.NarrativeDone)
+	return statusOnly(n.event(core.NarrativeIntent, "Framing the next step", text, firstActionID(response.Actions), target, core.NarrativeDone))
 }
 
 func (n *turnNarrator) actionGroup(actions []core.Action) core.NarrativeEvent {
@@ -114,7 +121,7 @@ func (n *turnNarrator) actionGroup(actions []core.Action) core.NarrativeEvent {
 	if len(targets) > 0 {
 		text = fmt.Sprintf("I’m going to work through a short sequence starting with %s.", strings.Join(targets, " then "))
 	}
-	return n.event(core.NarrativeActionGroup, "Sequencing actions", text, firstActionID(actions), strings.Join(targets, ", "), core.NarrativePending)
+	return statusOnly(n.event(core.NarrativeActionGroup, "Sequencing actions", text, firstActionID(actions), strings.Join(targets, ", "), core.NarrativePending))
 }
 
 func (n *turnNarrator) actionStarted(action core.Action) core.NarrativeEvent {
@@ -135,7 +142,7 @@ func (n *turnNarrator) actionStarted(action core.Action) core.NarrativeEvent {
 			"I’m moving forward with the next safe action.",
 		}
 	}
-	return n.event(core.NarrativeActionStarted, phaseForAction(action), n.pick(templates), action.ID, target, core.NarrativeRunning)
+	return statusOnly(n.event(core.NarrativeActionStarted, phaseForAction(action), n.pick(templates), action.ID, target, core.NarrativeRunning))
 }
 
 func (n *turnNarrator) actionFinished(result core.ActionResult) core.NarrativeEvent {
@@ -154,7 +161,7 @@ func (n *turnNarrator) actionFinished(result core.ActionResult) core.NarrativeEv
 		fmt.Sprintf("I got what I needed from that step: %s.", text),
 		fmt.Sprintf("That result came back as: %s.", text),
 	})
-	return n.event(core.NarrativeActionFinished, "Reviewing the result", text, result.Action.ID, actionTarget(result.Action), status)
+	return statusOnly(n.event(core.NarrativeActionFinished, "Reviewing the result", text, result.Action.ID, actionTarget(result.Action), status))
 }
 
 func (n *turnNarrator) verificationStarted(action core.Action) core.NarrativeEvent {
@@ -196,7 +203,7 @@ func (n *turnNarrator) turnFinished(summary string) core.NarrativeEvent {
 	if text == "" {
 		text = "This turn is complete."
 	}
-	return n.event(core.NarrativeTurnFinished, "Done", text, "", "", core.NarrativeDone)
+	return statusOnly(n.event(core.NarrativeTurnFinished, "Done", text, "", "", core.NarrativeDone))
 }
 
 func (n *turnNarrator) pick(candidates []string) string {

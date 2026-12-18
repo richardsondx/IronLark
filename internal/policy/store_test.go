@@ -89,3 +89,26 @@ func TestAutoAcceptThroughRoundTrip(t *testing.T) {
 		t.Fatalf("expected cleared auto accept threshold, got %q %t", level, ok)
 	}
 }
+
+func TestPathRulesCoverAllTargets(t *testing.T) {
+	allow := Rule{Kind: RulePathPrefix, Decision: DecisionAllow, Value: "/app"}
+	deny := Rule{Kind: RulePathPrefix, Decision: DecisionDeny, Value: "/private"}
+	a := core.Action{Type: core.ActionReadFiles, Path: "/app/a", Paths: []string{"/app/b", "/app/sub/c"}}
+	if !matchesRule(allow, a) || matchesRule(deny, a) {
+		t.Fatal("expected only allow")
+	}
+	for _, other := range []string{"/application/b", "/app/../private/file", "/private/file"} {
+		a.Paths[1] = other
+		if matchesRule(allow, a) || matchesRule(deny, a) != (other != "/application/b") {
+			t.Errorf("incorrect match for %s", other)
+		}
+	}
+	a.Path = "/private/.env"
+	a.Paths = []string{"/app/a"}
+	if matchesRule(allow, a) || !matchesRule(deny, a) || NewClassifier(nil).actionPathRisk(a) == core.RiskLow {
+		t.Fatal("primary target hidden by paths")
+	}
+	if matchesRule(allow, core.Action{Type: core.ActionRunShell, Path: "/app/a"}) {
+		t.Fatal("file approval covered a shell action")
+	}
+}

@@ -232,6 +232,15 @@ func runAgentWorkspace(ctx context.Context, flags *rootFlags, initialPrompt stri
 		return err
 	}
 	manager := agent.SessionManager{Store: application.Agents}
+	if application.Provider == nil {
+		inspected, err := manager.Inspect(ctx, workspace)
+		if err != nil {
+			return err
+		}
+		if inspected.State == agent.StateStale {
+			return fmt.Errorf("no credentials for %s: configure the provider key on this host or run lk init for first-time OpenAI setup", application.Runtime.ProviderName)
+		}
+	}
 	workspace, err = manager.EnsureWorkspace(ctx, workspace, executable, runnerArgs)
 	if err != nil {
 		if isAgentStartTimeout(err) {

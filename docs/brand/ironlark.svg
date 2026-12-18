@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="name desc">
+  <title id="name">IronLark</title>
+  <desc id="desc">A golden lark in flight. An AI terminal agent for SSH sessions.</desc>
+  <defs>
+    <linearGradient id="sky"><stop stop-color="#0b131e"/><stop offset="1" stop-color="#122b35"/></linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#7ae6d1" stroke-opacity=".09"/></pattern>
+    <linearGradient id="gold" x2=".8" y2="1"><stop stop-color="#fff3ab"/><stop offset="1" stop-color="#ffc250"/></linearGradient>
+    <clipPath id="card"><rect width="1200" height="300" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="1200" height="300" fill="url(#sky)"/>
+    <path fill="url(#grid)" d="M590 0H1200V300H590z"/>
+    <g stroke="#73d9bd" stroke-width="1.2" fill="none" opacity=".21">
+      <ellipse cx="930" cy="155" rx="340" ry="107" transform="rotate(-23 930 155)"/>
+      <ellipse cx="930" cy="155" rx="389" ry="129" transform="rotate(-23 930 155)"/>
+      <ellipse cx="930" cy="155" rx="440" ry="152" transform="rotate(-23 930 155)"/>
+      <circle cx="930" cy="155" r="130" stroke-dasharray="3 8"/>
+    </g>
+    <g font-family="Arial,Helvetica,sans-serif">
+      <path d="M67 48l12 10-12 10m18 0h16" fill="none" stroke="#7aebce" stroke-width="4"/>
+      <text x="120" y="66" font-family="monospace" font-size="20" letter-spacing="3" fill="#7aebce">SSH TERMINAL AGENT</text>
+      <text x="58" y="177" font-weight="700" font-size="114" letter-spacing="-6" fill="#f6f8f6">Iron<tspan fill="#ffd16a">Lark</tspan></text>
+      <text x="66" y="241" font-size="30" fill="#d4e1ec">Inspect a host. Review the fix. Reconnect.</text>
+    </g>
+    <g transform="translate(733 22)">
+      <path fill="#d98a34" d="M208 129L193 30 255 103 234 156Z"/>
+      <path fill="url(#gold)" d="M24 7L222 94 254 133 309 93 342 94 384 113 335 120 253 174 180 187 24 248 114 177 40 166 156 153Z"/>
+      <path fill="#f89f3b" d="M156 153L254 133 180 187 24 248 114 177Z"/>
+      <path fill="#ffbd46" d="M24 7L254 133 156 153Z"/>
+      <path fill="#112833" d="M24 7L168 143 254 133 156 153Z"/>
+      <path fill="#112833" d="M335 120L349 107 384 113Z"/>
+      <circle cx="324" cy="105" r="4.5" fill="#112833"/>
+    </g>
+  </g>
+</svg>

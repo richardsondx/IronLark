@@ -393,9 +393,19 @@ func newPolicyDecisionCommand(flags *rootFlags, decision policypkg.Decision) *co
 			case "action":
 				rule = policypkg.Rule{Decision: decision, Kind: policypkg.RuleActionType, Value: args[1], Action: args[1], Scope: "machine"}
 			case "command":
-				rule = policypkg.Rule{Decision: decision, Kind: policypkg.RuleCommandPrefix, Value: args[1], Action: string(core.ActionRunShell), Scope: "machine"}
+				if strings.TrimSpace(args[1]) == "" {
+					return fmt.Errorf("command must not be empty")
+				}
+				rule = policypkg.RuleForAction(core.Action{Type: core.ActionRunShell, Command: args[1]}, decision)
 			case "path":
-				rule = policypkg.Rule{Decision: decision, Kind: policypkg.RulePathPrefix, Value: args[1], Scope: "machine"}
+				if strings.TrimSpace(args[1]) == "" {
+					return fmt.Errorf("path must not be empty")
+				}
+				path, err := filepath.Abs(strings.TrimSpace(args[1]))
+				if err != nil {
+					return err
+				}
+				rule = policypkg.Rule{Decision: decision, Kind: policypkg.RulePathPrefix, Value: path, Scope: "machine"}
 			default:
 				return fmt.Errorf("unknown policy type %q", args[0])
 			}
@@ -802,6 +812,9 @@ func newRunCommand(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			application.Renderer.PlannedActions([]core.Action{action}, []core.RiskReport{report})
+			if application.Runtime.ReadOnly && report.Level != core.RiskLow {
+				return fmt.Errorf("blocked by read-only mode")
+			}
 			if application.Runtime.ApprovalMode == core.ApprovalSuggest {
 				return nil
 			}
@@ -1017,6 +1030,9 @@ func newUndoCommand(flags *rootFlags) *cobra.Command {
 		Short: "Restore a saved file backup",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if flags.readOnly {
+				return fmt.Errorf("undo is disabled in read-only mode")
+			}
 			application, err := buildApp(flags)
 			if err != nil {
 				return err
@@ -1044,6 +1060,9 @@ func newRestoreCommand(flags *rootFlags) *cobra.Command {
 		Short: "Restore a saved checkpoint",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if flags.readOnly {
+				return fmt.Errorf("restore is disabled in read-only mode")
+			}
 			application, err := buildApp(flags)
 			if err != nil {
 				return err

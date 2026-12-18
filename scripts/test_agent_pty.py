@@ -1,4 +1,5 @@
 """Offline terminal smoke test. Run after make build on macOS or Linux."""
+import errno
 import fcntl
 import json
 import os
@@ -35,10 +36,10 @@ class Provider(BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, root, env, *args):
+    def __init__(self, root, env, *args, command=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 92, 0, 0))
-        self.process = subprocess.Popen([BINARY, "agent", "--color", "never", *args],
+        self.process = subprocess.Popen(command or [BINARY, "agent", "--color", "never", *args],
                                         env=env, cwd=root, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         self.buffer = b""
@@ -58,7 +59,18 @@ class Terminal:
     def close(self, keys):
         self.send(keys)
         self.expect(b"\033[?1049l")
-        if self.process.wait(timeout=4) != 0:
+        # Drain the PTY while ssh flushes its disconnect message and restores modes.
+        deadline = time.monotonic() + 5
+        while self.process.poll() is None and time.monotonic() < deadline:
+            if select.select([self.master], [], [], 0.05)[0]:
+                try:
+                    if not os.read(self.master, 65536):
+                        break
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+        if self.process.wait(timeout=2) != 0:
             raise AssertionError("terminal client failed")
         os.close(self.master)
 

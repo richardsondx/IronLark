@@ -84,6 +84,9 @@ func (r *AgentRenderer) mergeResultIntoEntryLocked(result core.ActionResult) boo
 	case transcriptEntryAction:
 		entry.Status = status
 		entry.Summary = firstNonEmpty(result.Summary, entry.Summary, result.Action.Title)
+		if entry.Streamed && strings.TrimSpace(entry.Summary) == strings.TrimSpace(result.Stdout) {
+			entry.Summary = ""
+		}
 		entry.Details = append(entry.Details, resultExtraDetailLines(r, result, includeStreams)...)
 		if len(entry.Details) <= 6 {
 			entry.Expanded = true
@@ -267,6 +270,9 @@ func (r *AgentRenderer) appendNarrativeLocked(event core.NarrativeEvent) {
 		if r.actionStatus != "" {
 			r.actionStatus = phase
 		}
+	}
+	if event.StatusOnly {
+		return
 	}
 	r.appendEntryLocked(TranscriptEntry{
 		Kind:     transcriptEntryNarration,

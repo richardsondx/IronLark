@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -60,12 +61,16 @@ func (c Client) UpdateExecutable(ctx context.Context, executablePath string) (st
 	if err != nil {
 		return "", err
 	}
-	downloadURL := ""
+	var downloadURL, manifestURL string
 	for _, asset := range release.Assets {
 		if asset.Name == assetName {
 			downloadURL = asset.BrowserDownloadURL
-			break
+		} else if asset.Name == "checksums.txt" {
+			manifestURL = asset.BrowserDownloadURL
 		}
+	}
+	if manifestURL == "" {
+		return "", fmt.Errorf("release %s lacks checksums.txt", release.TagName)
 	}
 	if downloadURL == "" {
 		return "", fmt.Errorf("release %s does not contain asset %s", release.TagName, assetName)
@@ -82,6 +87,13 @@ func (c Client) UpdateExecutable(ctx context.Context, executablePath string) (st
 
 	archivePath := filepath.Join(tmpDir, assetName)
 	if err := c.downloadFile(ctx, downloadURL, archivePath); err != nil {
+		return "", err
+	}
+	manifest := filepath.Join(tmpDir, "checksums.txt")
+	if err := c.downloadFile(ctx, manifestURL, manifest); err != nil {
+		return "", err
+	}
+	if err := verifyArchive(archivePath, manifest); err != nil {
 		return "", err
 	}
 	extractedPath, err := extractBinary(archivePath, tmpDir, "lark")
@@ -116,6 +128,37 @@ func (c Client) downloadFile(ctx context.Context, url, dest string) error {
 	return err
 }
 
+func verifyArchive(archive, manifest string) error {
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err = io.Copy(hash, f); err != nil {
+		return err
+	}
+	expected := fmt.Sprintf("%x", hash.Sum(nil))
+	matches := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == filepath.Base(archive) {
+			if fields[0] != expected {
+				return fmt.Errorf("SHA-256 mismatch for %s", fields[1])
+			}
+			matches++
+		}
+	}
+	if matches != 1 {
+		return fmt.Errorf("expected one checksum for %s, found %d", filepath.Base(archive), matches)
+	}
+	return nil
+}
+
 func extractBinary(archivePath, destDir, binaryName string) (string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -136,7 +179,7 @@ func extractBinary(archivePath, destDir, binaryName string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if filepath.Base(hdr.Name) != binaryName {
+		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Name != binaryName {
 			continue
 		}
 		outPath := filepath.Join(destDir, binaryName)
@@ -161,15 +204,28 @@ func replaceExecutable(targetPath, sourcePath string) error {
 	if err != nil {
 		return err
 	}
-	tmpTarget := targetPath + ".tmp"
-	data, err := os.ReadFile(sourcePath)
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".lark-update-*")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(tmpTarget, data, info.Mode().Perm()); err != nil {
+	defer os.Remove(tmp.Name())
+	src, err := os.Open(sourcePath)
+	if err != nil {
+		tmp.Close()
 		return err
 	}
-	return os.Rename(tmpTarget, targetPath)
+	defer src.Close()
+	if _, err = io.Copy(tmp, src); err == nil {
+		err = tmp.Chmod(info.Mode().Perm())
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), targetPath)
 }
 
 func (c Client) repoSlug() string {
