@@ -175,6 +175,29 @@ You can also review a config change directly on the droplet:
 lk edit /etc/ssh/sshd_config "disable password authentication and preserve the rest of the file"
 ```
 
+## Working in the agent terminal
+
+Start with `lk agent --read-only` to inspect an unfamiliar host. Type `/status` to check the working directory, provider, model, approval mode, thread and request count without calling a model. Use `lk agent` for a writable session.
+
+| While using `lk agent` | What happens |
+| --- | --- |
+| Ctrl+R or Tab | Search recent requests from this thread. Type to filter, use arrows to select, Enter to edit and Esc to return to your draft. |
+| Ctrl+O | Insert a newline. Bracketed paste also keeps multiple lines together until Enter. |
+| Ctrl+A / Ctrl+E | Move to the start or end of the draft. |
+| Ctrl+W / Ctrl+U / Ctrl+K | Erase the previous word, text before the cursor or text after it. |
+| Ctrl+C | Clear the draft at the prompt or interrupt a model request while thinking. |
+| PgUp / PgDn | Review earlier output, including the diff while an approval is open. |
+| Ctrl+] | Detach from a runner and leave it running. Use `lk agent list` and `lk agent attach <workspace>` to return. |
+| `/exit` | End the agent session. |
+
+Use `/watch` or `/recover` to start composing an operational request. Review its target before pressing Enter. When an approval, secret prompt or draft is already open, reconnect without a task and finish that interaction first. A task supplied on reconnect is accepted only at an empty task prompt.
+
+**Context and privacy.** Existing threads replay recent turns and the rolling summary. `--no-context` uses a separate workspace without thread replay. It still records local session data. `/clear` clears the active conversation and screen while retaining the saved thread. Secret fields start masked. `/secret visible` reveals typing on screen, which can also appear in terminal recordings. Use `/secret hidden` to restore masking. Ordinary chat text is never a secret field.
+
+**Execution policy.** Low-risk shell inspection requires static arguments and an accepted command at every pipeline stage. Redirections, dynamic arguments and unsupported syntax require a higher risk rating. Saved shell approvals now match the command, directory and detach setting. Older command signatures only allow matching low-risk inspections. Review existing automatic approval thresholds with `/policy`. Inline shells inherit the process environment and no longer load login profiles. Read-only mode still allows local bookkeeping, model requests and inspection tools. Run untrusted workloads under an appropriately restricted OS account.
+
+For local verification, run `go test -race ./...`, `go vet ./...`, `make build` and `python3 scripts/test_agent_pty.py`. The terminal test runs the built binary with a temporary home and a loopback model fixture. It checks that reconnecting with a task cannot accept a pending write, then explicitly approves the write and checks the result.
+
 ## Operator Workflows
 
 IronLark is strongest when you use it for delegated terminal work, not just one-shot questions.

@@ -79,3 +79,21 @@ func TestDangerousShellPatternsAreHighRisk(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectionRequiresCompleteStaticCommand(t *testing.T) {
+	c := NewClassifier([]string{"private.txt"})
+	for _, tc := range []struct {
+		low      bool
+		commands []string
+	}{
+		{true, []string{"pwd", "ls -la", "git status --short", "git branch --list", "cat 'a b' | grep error | head -5", "printf '%s' 'a > b'", "sed -n '1,20p' app.log"}},
+		{false, []string{"ss -K", "ss -anD file", "lsof -D ufile", "pwd > result", "ls; touch result", "ls | tee result", "pwd && rm file", "cat $(pwd)", "ls &", "git branch new", "git diff --output=result", "find . -delete", "sed -n 'w result' app.log", "rg --pre=tool foo", "journalctl --rotate", "cat private.txt", "sudo cat x", "cat .env", "cat $FILE"}},
+	} {
+		for _, cmd := range tc.commands {
+			report, err := c.Classify(core.Action{Type: core.ActionRunShell, Command: cmd}, true)
+			if err != nil || (report.Level == core.RiskLow) != tc.low {
+				t.Errorf("%q got %+v %v", cmd, report, err)
+			}
+		}
+	}
+}

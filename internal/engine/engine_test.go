@@ -1782,3 +1782,82 @@ func (r *trackingRenderer) ReadPrompt(prefix string) (string, error) {
 }
 func (r *trackingRenderer) Message(text string)     { r.messages = append(r.messages, text) }
 func (r *trackingRenderer) MessageJSON(v any) error { return nil }
+
+func TestChatRestoresThreadAndStatusLocally(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		e, _ := testEngine(t, core.InteractionExecuteFirst)
+		e.Runtime.ThreadID = "resume"
+		e.Runtime.NoContext = off
+		e.Threads = threads.Store{Dir: t.TempDir()}
+		e.Sessions = sessions.Store{Dir: t.TempDir()}
+		if err := e.Threads.Save(threads.Thread{ID: "resume", Turns: []threads.ThreadTurn{{UserPrompt: "prior task", AssistantSummary: "prior result"}}}); err != nil {
+			t.Fatal(err)
+		}
+		r := &trackingRenderer{prompts: []string{"/status", "what was the result?", "quit"}}
+		e.Renderer = r
+		f := &fakeProvider{responses: []core.LLMResponse{{Summary: "Done"}}}
+		e.Provider = f
+		if err := e.RunChat(context.Background(), "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.requests) != 1 || !strings.Contains(strings.Join(r.messages, " "), "Workspace") {
+			t.Fatalf("status: %v calls %d", r.messages, len(f.requests))
+		}
+		if strings.Contains(f.requests[0].Messages[0].Content, "prior task") == off {
+			t.Fatalf("incorrect thread replay, disabled=%t", off)
+		}
+	}
+}
+
+func TestProviderSwitchIsAtomic(t *testing.T) {
+	e, _ := testEngine(t, core.InteractionExecuteFirst)
+	e.Runtime.ProviderName = "original"
+	e.Runtime.Model = "old"
+	f := &fakeProvider{}
+	e.Provider = f
+	e.Executor.Provider = f
+	if err := e.switchProvider("missing"); err == nil || e.Provider != f || e.Runtime.ProviderName != "original" || e.Executor.Provider != f {
+		t.Fatal("failed switch changed active provider")
+	}
+	t.Setenv("IRON_TEST_PROVIDER", "fixture")
+	e.Runtime.Config.Providers["fixture"] = cfgpkg.ProviderConfig{Type: "openai-compatible", APIKeyEnv: "IRON_TEST_PROVIDER", DefaultModel: "new"}
+	if err := e.switchProvider("fixture"); err != nil || e.Provider != e.Executor.Provider || e.Runtime.Model != "new" || e.Executor.ProviderModel != "new" {
+		t.Fatalf("switch failed: %v", err)
+	}
+}
+
+func TestProgressTracksOutputAndSkippedWork(t *testing.T) {
+	tracker := completionTracker{budget: turnBudget{Soft: 8, Hard: 12}}
+	result := core.ActionResult{Action: core.Action{Type: core.ActionRunShell, Command: "tail log"}, Summary: "read log"}
+	for i := 1; i <= 4; i++ {
+		result.Stdout = strings.Repeat("x", i)
+		if !tracker.decideContinuation(core.LLMResponse{}, []core.ActionResult{result}, false, false, i).Continue {
+			t.Fatal("changing output was counted as a stall")
+		}
+	}
+	reply := core.LLMResponse{Summary: "done"}
+	if !tracker.decideContinuation(reply, nil, true, false, 5).Continue {
+		t.Fatal("missing finish reminder")
+	}
+	if tracker.decideContinuation(reply, nil, true, false, 6).Status != core.CompletionIncompleteNoProgress {
+		t.Fatal("identical answer caused another request")
+	}
+	result.Skipped = true
+	finish := core.LLMResponse{Actions: []core.Action{{Type: core.ActionFinish}}}
+	if tracker.decideContinuation(finish, []core.ActionResult{result}, true, false, 7).Status == core.CompletionFinished {
+		t.Fatal("skipped work marked complete")
+	}
+}
+
+func TestUnplannedVerificationRequiresDecision(t *testing.T) {
+	e, _ := testEngine(t, core.InteractionPlanFirst)
+	r := &trackingRenderer{approvalChoices: []core.ApprovalDecision{{Kind: core.ApprovalDecisionCancel}}}
+	e.Renderer = r
+	_, _, err := e.executeTurn(context.Background(), core.LLMResponse{Verification: []core.Verification{{Type: core.ActionRunShell, Command: "pwd > marker"}}})
+	if !errors.Is(err, errTurnStopped) {
+		t.Fatalf("verification bypassed cancellation: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.Runtime.WorkingDir, "marker")); !os.IsNotExist(err) {
+		t.Fatal("verification wrote before approval")
+	}
+}

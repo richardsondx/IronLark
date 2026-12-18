@@ -57,7 +57,7 @@ type Executor struct {
 	OpsFetcher interface {
 		Fetch(query string, since time.Time, limit int) (string, error)
 	}
-	StartWatcher func(ctx context.Context, query, executable string) (OpsLaunchResult, error)
+	StartWatcher  func(ctx context.Context, query, executable string) (OpsLaunchResult, error)
 	StartRecovery func(ctx context.Context, goal, executable string) (OpsLaunchResult, error)
 }
 
@@ -417,7 +417,14 @@ func (e *Executor) runShell(ctx context.Context, dir, shell, command string) (st
 }
 
 func (e *Executor) runShellStream(ctx context.Context, dir, shell string, action core.Action, onChunk func(core.ActionOutputChunk)) shellRunResult {
-	cmd := exec.CommandContext(ctx, shell, "-lc", action.Command)
+	cmd := exec.CommandContext(ctx, shell, "-c", action.Command)
+	cmd.Cancel = func() error { return killProcessGroup(cmd.Process) }
+	// Drain both pipes concurrently, but give renderers a single event stream.
+	if onChunk != nil {
+		emit := onChunk
+		var mu sync.Mutex
+		onChunk = func(chunk core.ActionOutputChunk) { mu.Lock(); defer mu.Unlock(); emit(chunk) }
+	}
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -450,7 +457,9 @@ func (e *Executor) runShellStream(ctx context.Context, dir, shell string, action
 	if stallWindow > 0 {
 		stallCtx, cancel := context.WithCancel(context.Background())
 		stallCancel = cancel
+		stallDone := make(chan struct{})
 		go func() {
+			defer close(stallDone)
 			ticker := time.NewTicker(minDuration(5*time.Second, stallWindow))
 			defer ticker.Stop()
 			for {
@@ -471,7 +480,8 @@ func (e *Executor) runShellStream(ctx context.Context, dir, shell string, action
 				}
 			}
 		}()
-		defer stallCancel()
+		stop := stallCancel
+		stallCancel = func() { stop(); <-stallDone }
 	}
 
 	type streamResult struct {
@@ -492,13 +502,17 @@ func (e *Executor) runShellStream(ctx context.Context, dir, shell string, action
 		}
 	}()
 
-	waitErr := cmd.Wait()
 	var streamErr error
 	for i := 0; i < 2; i++ {
 		result := <-streamDone
 		if streamErr == nil && result.err != nil && !isIgnorableStreamReadError(result.err) {
 			streamErr = result.err
 		}
+	}
+	// Wait closes StdoutPipe and StderrPipe, so finish reading first.
+	waitErr := cmd.Wait()
+	if stallCancel != nil {
+		stallCancel()
 	}
 	stdout := e.Redactor.Text(stdoutBuf.String())
 	stderr := e.Redactor.Text(stderrBuf.String())
@@ -544,30 +558,44 @@ func isIgnorableStreamReadError(err error) bool {
 		strings.Contains(message, "closed pipe")
 }
 
+// Mark activity on every pipe read, even if a program never prints a newline.
+type activityReader struct {
+	io.Reader
+	mark func()
+}
+
+func (r activityReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.mark != nil {
+		r.mark()
+	}
+	return n, err
+}
+
 func (e *Executor) captureStream(buf *cappedBuffer, reader io.Reader, actionID string, stream core.ActionOutputStream, onChunk func(core.ActionOutputChunk), onActivity func()) error {
-	streamReader := bufio.NewReader(reader)
+	streamReader := bufio.NewReaderSize(activityReader{reader, onActivity}, 16*1024)
+	skipping := false
 	for {
-		line, err := streamReader.ReadString('\n')
+		line, err := streamReader.ReadSlice('\n')
 		if len(line) > 0 {
-			if onActivity != nil {
-				onActivity()
+			_, _ = buf.Write(line)
+		}
+		// Never emit pieces of an oversized line separately. Redaction patterns
+		// may straddle the boundary, and a single line can exhaust the terminal.
+		if onChunk != nil && !skipping && len(line) > 0 {
+			text := "[long output line omitted from live preview]"
+			if err != bufio.ErrBufferFull {
+				text = strings.TrimRight(e.Redactor.Text(string(line)), "\n")
 			}
-			_, _ = buf.Write([]byte(line))
-			if onChunk != nil {
-				text := strings.TrimRight(e.Redactor.Text(line), "\n")
-				if strings.TrimSpace(text) != "" {
-					onChunk(core.ActionOutputChunk{
-						ActionID: actionID,
-						Stream:   stream,
-						Text:     text,
-					})
-				}
+			if strings.TrimSpace(text) != "" {
+				onChunk(core.ActionOutputChunk{ActionID: actionID, Stream: stream, Text: text})
 			}
 		}
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
+		skipping = err == bufio.ErrBufferFull
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil && !skipping {
 			return err
 		}
 	}

@@ -2,20 +2,23 @@ package render
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/richardsondx/IronLark/internal/buildinfo"
 	"github.com/richardsondx/IronLark/internal/checkpoints"
 	ctxpkg "github.com/richardsondx/IronLark/internal/context"
@@ -23,10 +26,13 @@ import (
 	"github.com/richardsondx/IronLark/internal/patches"
 	"github.com/richardsondx/IronLark/internal/policy"
 	"github.com/richardsondx/IronLark/internal/sessions"
+	"github.com/richardsondx/IronLark/internal/ttyinput"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
 type AgentMeta struct {
+	ReadOnly         bool
 	Host             string
 	CWD              string
 	Provider         string
@@ -61,8 +67,14 @@ type keyKind int
 
 const (
 	keyUnknown keyKind = iota
+	keyHistory
+	keyEraseWord
+	keyEraseStart
+	keyEraseEnd
+	keyNewline
 	keyPrintable
 	keyPaste
+	keyInitialPrompt
 	keyEnter
 	keyBackspace
 	keyUp
@@ -132,8 +144,7 @@ type AgentRenderer struct {
 	composer         []rune
 	cursor           int
 	promptHistory    []string
-	historyIndex     int
-	historyDraft     []rune
+	historyQuery     []rune
 	overlay          overlayKind
 	overlayIndex     int
 	thinking         bool
@@ -161,6 +172,7 @@ type AgentRenderer struct {
 	contextUsed int
 	contextMax  int
 
+	thinkingDone     chan struct{}
 	thinkingRawIn    *os.File
 	thinkingRawState *term.State
 }
@@ -173,12 +185,13 @@ func NewAgent(in io.Reader, out, err io.Writer, colorMode string, meta AgentMeta
 		Color:          shouldUseAgentColor(out, colorMode),
 		meta:           meta,
 		redrawInterval: 100 * time.Millisecond,
-		secretVisible:  true,
+
 		slashCommands: []slashCommand{
 			{Label: "model", Execute: "/model"},
 			{Label: "provider", Execute: "/provider"},
 			{Label: "policy", Execute: "/policy"},
 			{Label: "ops", Execute: "/ops"},
+			{Label: "status", Execute: "/status"},
 			{Label: "watch", Execute: "/watch "},
 			{Label: "recover", Execute: "/recover "},
 			{Label: "clear", Execute: "/clear"},
@@ -189,6 +202,9 @@ func NewAgent(in io.Reader, out, err io.Writer, colorMode string, meta AgentMeta
 	}
 	if file, ok := in.(*os.File); ok {
 		renderer.rawIn = file
+	}
+	for _, prompt := range meta.RecentPrompts {
+		renderer.recordPromptHistoryLocked(sanitizeComposerText(prompt))
 	}
 	renderer.readKeyFn = renderer.readKey
 	renderer.sizeFn = renderer.measure
@@ -347,6 +363,12 @@ func (r *AgentRenderer) ApprovalPrompt(action core.Action, report core.RiskRepor
 		fmt.Sprintf("%s %s", r.agentActionTag(string(action.Type)), firstNonEmpty(action.Command, action.Path, action.Query, action.Title)),
 		fmt.Sprintf("%s=%s sudo=%t system=%t rollback=%t", r.agentLabel("risk"), r.agentRiskLevel(report.Level), report.NeedsSudo, report.TouchesSystemFiles, report.RollbackAvailable),
 	}
+	if report.Reason != "" {
+		lines = append(lines, "Policy: "+report.Reason)
+	}
+	if action.CWD != "" {
+		lines = append(lines, "Directory: "+action.CWD)
+	}
 	if action.Reason != "" {
 		lines = append(lines, r.agentLabel("why")+": "+action.Reason)
 	}
@@ -450,7 +472,20 @@ func (r *AgentRenderer) BeginThinking(label string) {
 		if state, err := term.MakeRaw(int(inFile.Fd())); err == nil {
 			r.thinkingRawIn = inFile
 			r.thinkingRawState = state
-			go r.thinkingInputLoop(inFile, stop)
+			done := make(chan struct{})
+			r.thinkingDone = done
+			go func() {
+				defer close(done)
+				_ = ttyinput.Read(inFile, stop, func(data []byte) error {
+					for _, b := range data {
+						if b == 3 {
+							_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
+							break
+						}
+					}
+					return nil
+				})
+			}()
 		}
 	}
 
@@ -478,36 +513,9 @@ func (r *AgentRenderer) BeginThinking(label string) {
 	}()
 }
 
-func (r *AgentRenderer) thinkingInputLoop(inFile *os.File, stop chan struct{}) {
-	buf := make([]byte, 1)
-	for {
-		// This read is blocking, but that's okay because term.Restore
-		// in EndThinking will usually break it or its side effects.
-		n, err := inFile.Read(buf)
-		if err != nil || n == 0 {
-			return
-		}
-
-		if buf[0] == 3 { // Ctrl-C
-			_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
-		}
-
-		select {
-		case <-stop:
-			return
-		default:
-		}
-	}
-}
-
 func (r *AgentRenderer) EndThinking() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.thinkingRawState != nil {
-		_ = term.Restore(int(r.thinkingRawIn.Fd()), r.thinkingRawState)
-		r.thinkingRawIn = nil
-		r.thinkingRawState = nil
-	}
 	r.stopThinkingLocked()
 	_ = r.drawLocked()
 }
@@ -613,7 +621,7 @@ func (r *AgentRenderer) Checkpoints(records []checkpoints.Record) error {
 
 func (r *AgentRenderer) PromptChoice() (string, error) {
 	r.writeBlock("Choose", []string{"1. Approve all", "2. Approve step by step", "3. Show commands only", "4. Cancel"})
-	return r.ReadPrompt("> ")
+	return r.readDecision("> ")
 }
 
 func (r *AgentRenderer) PromptApprovalChoice(current core.RiskLevel) (core.ApprovalDecision, error) {
@@ -661,7 +669,8 @@ func (r *AgentRenderer) Confirm(label string, double bool) (bool, error) {
 	if double {
 		prompt = fmt.Sprintf("High risk action. Type YES to run %s: ", label)
 	}
-	answer, err := r.ReadPrompt(prompt)
+	r.Message(prompt)
+	answer, err := r.readDecision(prompt)
 	if err != nil {
 		return false, err
 	}
@@ -672,9 +681,16 @@ func (r *AgentRenderer) Confirm(label string, double bool) (bool, error) {
 	return strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes"), nil
 }
 
+func (r *AgentRenderer) readDecision(prefix string) (string, error) {
+	if f, ok := r.inFile(); ok && term.IsTerminal(int(f.Fd())) {
+		return r.readPromptRaw(f, false)
+	}
+	return r.readPromptBuffered(prefix)
+}
+
 func (r *AgentRenderer) ReadPrompt(prefix string) (string, error) {
 	if inFile, ok := r.inFile(); ok && term.IsTerminal(int(inFile.Fd())) {
-		return r.readPromptRaw(inFile)
+		return r.readPromptRaw(inFile, true)
 	}
 	return r.readPromptBuffered(prefix)
 }
@@ -698,7 +714,7 @@ func (r *AgentRenderer) readPromptBuffered(prefix string) (string, error) {
 	_ = r.drawLocked()
 	r.mu.Unlock()
 	line, err := r.In.ReadString('\n')
-	if err != nil && err != io.EOF {
+	if err != nil && (err != io.EOF || line == "") {
 		return "", err
 	}
 	line = strings.TrimSpace(line)
@@ -746,7 +762,7 @@ func (r *AgentRenderer) readSecretBuffered(prefix string) (string, error) {
 	return value, nil
 }
 
-func (r *AgentRenderer) readPromptRaw(inFile *os.File) (string, error) {
+func (r *AgentRenderer) readPromptRaw(inFile *os.File, task bool) (string, error) {
 	oldState, err := term.MakeRaw(int(inFile.Fd()))
 	if err != nil {
 		return "", err
@@ -769,6 +785,9 @@ func (r *AgentRenderer) readPromptRaw(inFile *os.File) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if !task && key.Kind == keyInitialPrompt {
+			continue
+		}
 		submitted, done := r.handleKey(key)
 		if done {
 			return submitted, nil
@@ -788,6 +807,7 @@ func (r *AgentRenderer) readApprovalDecisionRaw(inFile *os.File, current core.Ri
 	r.mu.Lock()
 	r.lastPrompt = "> "
 	r.overlay = overlayApprovalDecision
+	r.scrollOffset = 0
 	r.overlayIndex = 0
 	r.blocker = nil
 	r.approvalDecision = &approvalDecisionState{selected: 0, level: current}
@@ -807,6 +827,7 @@ func (r *AgentRenderer) readApprovalDecisionRaw(inFile *os.File, current core.Ri
 		r.mu.Lock()
 		result := r.approvalDecision.result
 		r.approvalDecision = nil
+		r.scrollOffset = 0
 		r.overlay = overlayNone
 		_ = r.drawLocked()
 		r.mu.Unlock()
@@ -943,13 +964,67 @@ func (r *AgentRenderer) handleKey(key keyPress) (string, bool) {
 	}
 
 	if key.Kind == keyInterrupt {
-		// Send SIGINT to the process. This will be caught by the engine's
-		// interrupt handler in generateResponse or elsewhere.
-		_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
+		r.resetComposerLocked()
+		r.overlay = overlayNone
+		r.overlayIndex = 0
+		_ = r.drawLocked()
 		return "", false
 	}
-
+	if key.Kind == keyInitialPrompt {
+		if r.overlay != overlayNone || len(r.composer) > 0 {
+			return "", false
+		}
+		prompt := strings.TrimSpace(sanitizeComposerText(key.Text))
+		if prompt != "" {
+			r.recordPromptHistoryLocked(prompt)
+			r.writeUserInputLocked(prompt)
+			_ = r.drawLocked()
+			return prompt, true
+		}
+		return "", false
+	}
+	if r.overlay == overlayHistory {
+		edited := true
+		switch key.Kind {
+		case keyPrintable:
+			r.historyQuery = append(r.historyQuery, key.Rune)
+		case keyPaste:
+			r.historyQuery = append(r.historyQuery, []rune(sanitizeComposerText(key.Text))...)
+		case keyBackspace:
+			if len(r.historyQuery) > 0 {
+				r.historyQuery = r.historyQuery[:len(r.historyQuery)-1]
+			}
+		case keyEraseStart:
+			r.historyQuery = nil
+		default:
+			edited = false
+		}
+		if edited {
+			r.overlayIndex = 0
+			_ = r.drawLocked()
+			return "", false
+		}
+	}
 	switch key.Kind {
+	case keyHistory:
+		r.openHistoryOverlayLocked()
+	case keyNewline:
+		r.insertTextLocked("\n")
+	case keyEraseWord:
+		start := r.cursor
+		for start > 0 && unicode.IsSpace(r.composer[start-1]) {
+			start--
+		}
+		for start > 0 && !unicode.IsSpace(r.composer[start-1]) {
+			start--
+		}
+		r.composer = slices.Delete(r.composer, start, r.cursor)
+		r.cursor = start
+	case keyEraseStart:
+		r.composer = slices.Delete(r.composer, 0, r.cursor)
+		r.cursor = 0
+	case keyEraseEnd:
+		r.composer = r.composer[:r.cursor]
 	case keyPrintable:
 		r.insertRuneLocked(key.Rune)
 	case keyPaste:
@@ -958,6 +1033,8 @@ func (r *AgentRenderer) handleKey(key keyPress) (string, bool) {
 		r.backspaceLocked()
 	case keyEscape:
 		r.overlay = overlayNone
+		_ = r.drawLocked()
+		return "", false
 	case keyUp:
 		switch r.overlay {
 		case overlayHistory:
@@ -1009,9 +1086,11 @@ func (r *AgentRenderer) handleKey(key keyPress) (string, bool) {
 			r.composer = append(r.composer[:r.cursor], r.composer[r.cursor+1:]...)
 		}
 	case keyPageUp:
-		r.scrollLocked(1)
+		_, h := r.sizeFn()
+		r.scrollLocked(max(1, h-7))
 	case keyPageDown:
-		r.scrollLocked(-1)
+		_, h := r.sizeFn()
+		r.scrollLocked(-max(1, h-7))
 	case keyTab:
 		switch r.overlay {
 		case overlayHistory:
@@ -1085,6 +1164,13 @@ func (r *AgentRenderer) handleKey(key keyPress) (string, bool) {
 			return "", false
 		case overlaySlash:
 			command := r.selectedSlashCommandLocked()
+			if strings.HasSuffix(command, " ") {
+				r.composer = []rune(command)
+				r.cursor = len(r.composer)
+				r.overlay = overlayNone
+				_ = r.drawLocked()
+				return "", false
+			}
 			if command == "/approval" {
 				r.openApprovalOverlayLocked()
 				_ = r.drawLocked()
@@ -1131,6 +1217,13 @@ func (r *AgentRenderer) handleApprovalDecisionKeyLocked(key keyPress) (string, b
 		return "", false
 	}
 	switch key.Kind {
+	case keyPageUp, keyPageDown:
+		_, h := r.sizeFn()
+		step := max(1, h-13)
+		if key.Kind == keyPageDown {
+			step = -step
+		}
+		r.scrollLocked(step)
 	case keyUp:
 		r.approvalDecision.selected = (r.approvalDecision.selected + 4) % 5
 	case keyDown:
@@ -1143,7 +1236,7 @@ func (r *AgentRenderer) handleApprovalDecisionKeyLocked(key keyPress) (string, b
 		if r.approvalDecision.selected == 2 {
 			r.approvalDecision.level = cycleRiskLevel(r.approvalDecision.level, -1)
 		}
-	case keyEscape:
+	case keyEscape, keyInterrupt:
 		r.approvalDecision.result = core.ApprovalDecision{Kind: core.ApprovalDecisionCancel}
 		r.approvalDecision.done = true
 	case keyEnter:
@@ -1260,17 +1353,18 @@ func (r *AgentRenderer) insertRuneLocked(ch rune) {
 	if ch < 32 || ch == 127 {
 		return
 	}
-	r.composer = sanitizeComposerRunes(append(r.composer, ch))
-	r.cursor = len(r.composer)
+	r.composer = slices.Insert(r.composer, r.cursor, ch)
+	r.cursor++
+
 }
 
 func (r *AgentRenderer) insertTextLocked(text string) {
-	text = sanitizeComposerText(text)
+	text = sanitizeComposerText(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"))
 	if text == "" {
 		return
 	}
-	r.composer = append(r.composer, []rune(text)...)
-	r.cursor = len(r.composer)
+	r.composer = slices.Insert(r.composer, r.cursor, []rune(text)...)
+	r.cursor += utf8.RuneCountInString(text)
 }
 
 func sanitizeComposerRunes(value []rune) []rune {
@@ -1281,11 +1375,10 @@ func sanitizeComposerRunes(value []rune) []rune {
 }
 
 func (r *AgentRenderer) backspaceLocked() {
-	if len(r.composer) == 0 {
-		return
+	if r.cursor > 0 {
+		r.composer = slices.Delete(r.composer, r.cursor-1, r.cursor)
+		r.cursor--
 	}
-	r.composer = r.composer[:len(r.composer)-1]
-	r.cursor = len(r.composer)
 }
 
 func (r *AgentRenderer) openModeOverlayLocked() {
@@ -1299,6 +1392,7 @@ func (r *AgentRenderer) openModeOverlayLocked() {
 
 func (r *AgentRenderer) openHistoryOverlayLocked() {
 	r.overlay = overlayHistory
+	r.historyQuery = nil
 	r.overlayIndex = 0
 }
 
@@ -1323,7 +1417,7 @@ func (r *AgentRenderer) updateOverlayLocked() {
 	if r.overlay == overlayHistory || r.overlay == overlayMode || r.overlay == overlayApproval || r.overlay == overlayApprovalDecision || r.overlay == overlayModel || r.overlay == overlayPolicy || r.overlay == overlayBlocker {
 		return
 	}
-	if strings.HasPrefix(composer, "/") {
+	if strings.HasPrefix(composer, "/") && !strings.ContainsAny(composer, " \t\n") {
 		r.overlay = overlaySlash
 		commands := r.filteredSlashCommandsLocked()
 		if len(commands) == 0 {
@@ -1348,7 +1442,7 @@ func (r *AgentRenderer) moveOverlayLocked(delta int) {
 	var size int
 	switch r.overlay {
 	case overlayHistory:
-		size = len(r.promptHistory)
+		size = len(r.historyMatchesLocked())
 	case overlayMode:
 		size = 2
 	case overlayApproval:
@@ -1378,18 +1472,22 @@ func (r *AgentRenderer) selectedModeCommandLocked() string {
 	return "/mode execute-first"
 }
 
+func (r *AgentRenderer) historyMatchesLocked() []string {
+	query := strings.ToLower(string(r.historyQuery))
+	var matches []string
+	for i := len(r.promptHistory) - 1; i >= 0; i-- {
+		if strings.Contains(strings.ToLower(r.promptHistory[i]), query) {
+			matches = append(matches, r.promptHistory[i])
+		}
+	}
+	return matches
+}
 func (r *AgentRenderer) selectedHistoryPromptLocked() string {
-	if len(r.promptHistory) == 0 {
+	matches := r.historyMatchesLocked()
+	if r.overlayIndex >= len(matches) {
 		return ""
 	}
-	if r.overlayIndex < 0 || r.overlayIndex >= len(r.promptHistory) {
-		r.overlayIndex = 0
-	}
-	idx := len(r.promptHistory) - 1 - r.overlayIndex
-	if idx < 0 || idx >= len(r.promptHistory) {
-		return ""
-	}
-	return r.promptHistory[idx]
+	return matches[r.overlayIndex]
 }
 
 func (r *AgentRenderer) secretToggleCommandLocked() slashCommand {
@@ -1498,6 +1596,7 @@ func (r *AgentRenderer) writeUserInput(prompt string) {
 }
 
 func (r *AgentRenderer) writeUserInputLocked(prompt string) {
+	r.scrollOffset = 0
 	lines := splitMessageLines(prompt)
 	r.appendEntryLocked(TranscriptEntry{
 		Kind:    transcriptEntryUser,
@@ -1508,15 +1607,11 @@ func (r *AgentRenderer) writeUserInputLocked(prompt string) {
 func (r *AgentRenderer) recordPromptHistoryLocked(prompt string) {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
-		r.historyIndex = 0
-		r.historyDraft = nil
 		return
 	}
 	if len(r.promptHistory) == 0 || r.promptHistory[len(r.promptHistory)-1] != prompt {
 		r.promptHistory = append(r.promptHistory, prompt)
 	}
-	r.historyIndex = 0
-	r.historyDraft = nil
 }
 
 func (r *AgentRenderer) resetComposerLocked() {
@@ -1524,50 +1619,15 @@ func (r *AgentRenderer) resetComposerLocked() {
 	r.cursor = 0
 }
 
-func (r *AgentRenderer) movePromptHistoryLocked(delta int) {
-	if len(r.promptHistory) == 0 {
-		return
-	}
-	if delta < 0 {
-		if r.historyIndex == 0 {
-			r.historyDraft = append([]rune(nil), r.composer...)
-		}
-		if r.historyIndex < len(r.promptHistory) {
-			r.historyIndex++
-		}
-	} else if delta > 0 {
-		if r.historyIndex == 0 {
-			return
-		}
-		r.historyIndex--
-	}
-
-	if r.historyIndex == 0 {
-		r.composer = append([]rune(nil), r.historyDraft...)
-		r.cursor = len(r.composer)
-		return
-	}
-
-	idx := len(r.promptHistory) - r.historyIndex
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(r.promptHistory) {
-		idx = len(r.promptHistory) - 1
-	}
-	r.composer = []rune(r.promptHistory[idx])
-	r.cursor = len(r.composer)
-}
-
 func (r *AgentRenderer) historyOverlayLinesLocked() []string {
-	if len(r.promptHistory) == 0 {
-		return []string{"History", "  no prompts yet"}
+	matches := r.historyMatchesLocked()
+	lines := []string{fmt.Sprintf("History · %d matches · type to filter · Esc to cancel", len(matches))}
+	if len(matches) == 0 {
+		return append(lines, "  no matching prompts")
 	}
-	lines := []string{"History"}
-	for idx := len(r.promptHistory) - 1; idx >= 0; idx-- {
-		lines = append(lines, r.overlayOptionLocked(len(r.promptHistory)-1-idx, r.promptHistory[idx], ""))
+	for i, prompt := range matches {
+		lines = append(lines, r.overlayOptionLocked(i, renderPromptValue(prompt), ""))
 	}
-	lines = append(lines, "  enter recalls selected prompt")
 	return lines
 }
 
@@ -1631,6 +1691,16 @@ func (r *AgentRenderer) stopThinkingLocked() {
 	if r.thinkingStop != nil {
 		close(r.thinkingStop)
 		r.thinkingStop = nil
+		if r.thinkingDone != nil {
+			<-r.thinkingDone
+			r.thinkingDone = nil
+		}
+		if r.thinkingRawState != nil {
+			_ = term.Restore(int(r.thinkingRawIn.Fd()), r.thinkingRawState)
+			r.thinkingRawIn = nil
+			r.thinkingRawState = nil
+		}
+
 	}
 }
 
@@ -1659,14 +1729,26 @@ func (r *AgentRenderer) writeBlock(title string, lines []string) {
 
 func (r *AgentRenderer) drawLocked() error {
 	width, height := r.sizeFn()
+	if width != r.lastWidth && len(r.entries) > 0 {
+		r.transcript = r.renderTranscriptLocked()
+	}
 	header := r.headerLines(width, height)
-	promptLines := r.promptLinesLocked(width)
+	promptLines, caretRow, cursorCol := r.promptLayoutLocked(width)
 	bodyHeight := height - len(header) - len(promptLines) - 3
 	if bodyHeight < 4 {
 		bodyHeight = 4
 	}
 
 	overlayLines := r.overlayLinesLocked(width)
+	// Keep the selected row and composer in view on short SSH terminals.
+	if limit := max(2, bodyHeight-2); len(overlayLines) > limit && r.overlay != overlayBlocker {
+		selected := r.overlayIndex
+		if r.overlay == overlayApprovalDecision && r.approvalDecision != nil {
+			selected = r.approvalDecision.selected
+		}
+		start := clamp(1+selected-(limit-2)/2, 1, len(overlayLines)-limit+1)
+		overlayLines = append([]string{overlayLines[0]}, overlayLines[start:start+limit-1]...)
+	}
 	bodyHeight -= len(overlayLines)
 	if bodyHeight < 2 {
 		bodyHeight = 2
@@ -1730,7 +1812,7 @@ func (r *AgentRenderer) drawLocked() error {
 	if len(frame) > height {
 		frame = frame[:height]
 	}
-	cursorRow, cursorCol := r.promptCursorPositionLocked(width, len(header), bodyHeight, len(overlayLines))
+	cursorRow := len(header) + bodyHeight + len(overlayLines) + 2 + caretRow
 	return r.renderFrameLocked(frame, width, cursorRow, cursorCol)
 }
 
@@ -1866,82 +1948,76 @@ func (r *AgentRenderer) statusLineLocked(width int) string {
 	case r.actionStatus != "":
 		label := thinkingFrames[r.actionFrame%len(thinkingFrames)] + " " + r.actionStatus
 		return truncate(statusWithLabel(width, label), width)
+	case r.scrollOffset > 0:
+		return statusWithLabel(width, fmt.Sprintf("%d lines above latest · PgDn to return", r.scrollOffset))
+	case r.overlay == overlayNone && len(r.composer) == 0 && width >= 55:
+		return statusWithLabel(width, "/ commands   Ctrl+R history   Ctrl+O newline   PgUp scroll")
 	default:
 		return base
 	}
 }
 
 func (r *AgentRenderer) promptLinesLocked(width int) []string {
-	if r.overlay == overlayBlocker && r.blocker != nil {
-		if r.blocker.editingFollow || r.blocker.focus == blockerFocusFollowUpInput {
-			return r.wrapPromptTailLocked("clarify> ", string(r.blocker.followUp), width, 3)
-		}
-		value := string(r.blocker.answer)
-		if r.blocker.action.InputKind == core.InputSecret && !r.secretVisible {
-			value = strings.Repeat("*", len(r.blocker.answer))
-		}
-		return r.wrapPromptTailLocked("> ", value, width, 3)
-	}
-	return r.wrapPromptTailLocked("> ", string(r.composer), width, 3)
-}
-
-func (r *AgentRenderer) wrapPromptTailLocked(prefix, value string, width, maxLines int) []string {
-	if maxLines <= 0 {
-		return nil
-	}
-	value = renderPromptValue(value)
-	if width <= 0 {
-		return []string{prefix + value}
-	}
-	continuationPrefix := strings.Repeat(" ", visibleWidth(prefix))
-	firstWidth := max(1, width-visibleWidth(prefix))
-	nextWidth := max(1, width-visibleWidth(continuationPrefix))
-	segments := wrapVisibleTail(value, firstWidth, nextWidth)
-	if len(segments) > maxLines {
-		segments = segments[len(segments)-maxLines:]
-	}
-	lines := make([]string, 0, len(segments))
-	for idx, segment := range segments {
-		linePrefix := continuationPrefix
-		if idx == 0 {
-			linePrefix = prefix
-		}
-		lines = append(lines, linePrefix+segment)
-	}
+	lines, _, _ := r.promptLayoutLocked(width)
 	return lines
 }
 
-func (r *AgentRenderer) promptCursorPositionLocked(width, headerHeight, bodyHeight, overlayHeight int) (int, int) {
-	const maxPromptLines = 3
+// One layout drives both paint and cursor positioning, in terminal cells.
+func (r *AgentRenderer) promptLayoutLocked(width int) ([]string, int, int) {
 	prefix, value, cursor := r.activePromptStateLocked()
-	value = renderPromptValue(value)
-	beforeCursor := renderPromptValue(sliceRunes(value, 0, cursor))
-	if cursor <= 0 {
-		beforeCursor = ""
+	available := max(1, width-visibleWidth(prefix))
+	lines := []string{}
+	var line strings.Builder
+	row, col, used := 0, 0, 0
+	flush := func() { lines = append(lines, line.String()); line.Reset(); used = 0 }
+	for i, ch := range []rune(value) {
+		if ch == '\n' {
+			if i == cursor {
+				row, col = len(lines), used
+			}
+			flush()
+			continue
+		}
+		text := string(ch)
+		if ch == '\t' {
+			text = "  "
+		}
+		cells := runewidth.RuneWidth(ch)
+		if ch == '\t' {
+			cells = 2
+		}
+		if used+cells > available && used > 0 {
+			flush()
+		}
+		if i == cursor {
+			row, col = len(lines), used
+		}
+		line.WriteString(text)
+		used += cells
 	}
-	firstWidth := max(1, width-visibleWidth(prefix))
-	continuationPrefix := strings.Repeat(" ", visibleWidth(prefix))
-	nextWidth := max(1, width-visibleWidth(continuationPrefix))
-	segments := wrapVisibleTail(beforeCursor, firstWidth, nextWidth)
-	if len(segments) > maxPromptLines {
-		segments = segments[len(segments)-maxPromptLines:]
+	if cursor == utf8.RuneCountInString(value) {
+		if used == available {
+			flush()
+		}
+		row, col = len(lines), used
 	}
-	row := headerHeight + bodyHeight + overlayHeight + 2 + len(segments) - 1
-	colPrefix := visibleWidth(prefix)
-	if len(segments) > 1 {
-		colPrefix = visibleWidth(continuationPrefix)
+	flush()
+	start := max(0, row-2)
+	end := min(len(lines), start+3)
+	lines = lines[start:end]
+	for i := range lines {
+		if i == 0 {
+			lines[i] = prefix + lines[i]
+		} else {
+			lines[i] = strings.Repeat(" ", visibleWidth(prefix)) + lines[i]
+		}
 	}
-	col := colPrefix + visibleWidth(segments[len(segments)-1]) + 1
-	if row < 1 {
-		row = 1
-	}
-	if col < 1 {
-		col = 1
-	}
-	return row, col
+	return lines, row - start, min(width, visibleWidth(prefix)+col+1)
 }
-
 func (r *AgentRenderer) activePromptStateLocked() (string, string, int) {
+	if r.overlay == overlayHistory {
+		return "find> ", string(r.historyQuery), len(r.historyQuery)
+	}
 	if r.overlay == overlayBlocker && r.blocker != nil {
 		if r.blocker.editingFollow || r.blocker.focus == blockerFocusFollowUpInput {
 			value := string(r.blocker.followUp)
@@ -1962,23 +2038,6 @@ func (r *AgentRenderer) activePromptStateLocked() (string, string, int) {
 		cursor = len(r.composer)
 	}
 	return "> ", value, cursor
-}
-
-func sliceRunes(value string, start, end int) string {
-	runes := []rune(value)
-	if start < 0 {
-		start = 0
-	}
-	if end < start {
-		end = start
-	}
-	if start > len(runes) {
-		start = len(runes)
-	}
-	if end > len(runes) {
-		end = len(runes)
-	}
-	return string(runes[start:end])
 }
 
 func (r *AgentRenderer) inputBorderLineLocked(width int) string {
@@ -2035,7 +2094,13 @@ func (r *AgentRenderer) contextWindowWidgetLocked() string {
 
 func (r *AgentRenderer) footerLineLocked(width int) string {
 	left := fmt.Sprintf(" IronLark Agent | approval=%s  mode=%s ", r.meta.ApprovalMode, r.currentModeLabel())
+	if r.meta.ReadOnly {
+		left = " READ ONLY | " + left
+	}
 	right := fmt.Sprintf(" \"%s\"  %s ", shortHost(r.meta.Host), r.meta.ThreadID)
+	if r.meta.ReadOnly && width < visibleWidth(right)+18 {
+		right = ""
+	}
 	label := joinFooterSides(left, right, width)
 	if !r.Color {
 		return label
@@ -2064,7 +2129,7 @@ func (r *AgentRenderer) overlayLinesLocked(width int) []string {
 		if r.approvalDecision != nil {
 			level = r.approvalDecision.level
 		}
-		lines := []string{"Choose"}
+		lines := []string{"Choose · PgUp/PgDn review · Esc cancel"}
 		options := approvalDecisionOptions(level)
 		for idx, option := range options {
 			lines = append(lines, r.overlayOptionLocked(idx, option, ""))
@@ -2273,85 +2338,6 @@ func (r *AgentRenderer) wrapWithWidth(line string, width int) []string {
 	return out
 }
 
-func wrapVisibleTail(value string, firstWidth, continuationWidth int) []string {
-	if firstWidth <= 0 {
-		firstWidth = 1
-	}
-	if continuationWidth <= 0 {
-		continuationWidth = firstWidth
-	}
-	if value == "" {
-		return []string{""}
-	}
-	segments := []string{}
-	width := firstWidth
-	for {
-		if visibleWidth(value) <= width {
-			segments = append([]string{value}, segments...)
-			break
-		}
-		keep := visibleTail(value, width)
-		segments = append([]string{keep}, segments...)
-		value = visibleTrimSuffix(value, width)
-		width = continuationWidth
-		if value == "" {
-			break
-		}
-	}
-	if len(segments) == 0 {
-		return []string{""}
-	}
-	return segments
-}
-
-func visibleTail(value string, width int) string {
-	if width <= 0 || value == "" {
-		return ""
-	}
-	total := visibleWidth(value)
-	if total <= width {
-		return value
-	}
-	return visibleDropPrefix(value, total-width)
-}
-
-func visibleTrimSuffix(value string, width int) string {
-	total := visibleWidth(value)
-	if width <= 0 || total <= width {
-		return ""
-	}
-	return truncateVisible(value, total-width)
-}
-
-func visibleDropPrefix(value string, width int) string {
-	if width <= 0 {
-		return value
-	}
-	trimmed := value
-	remaining := width
-	for i := 0; i < len(trimmed) && remaining > 0; {
-		if trimmed[i] == 27 {
-			end := ansiSequenceEnd(trimmed, i)
-			if end <= i {
-				trimmed = trimmed[i+1:]
-				i = 0
-				continue
-			}
-			trimmed = trimmed[end:]
-			i = 0
-			continue
-		}
-		_, size := utf8.DecodeRuneInString(trimmed[i:])
-		if size <= 0 {
-			size = 1
-		}
-		trimmed = trimmed[i+size:]
-		remaining--
-		i = 0
-	}
-	return trimmed
-}
-
 func splitMessageLines(text string) []string {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	parts := strings.Split(text, "\n")
@@ -2430,7 +2416,7 @@ func (r *AgentRenderer) bodyWidth() int {
 func (r *AgentRenderer) measure() (int, int) {
 	width, height := 80, 24
 	if file, ok := r.Out.(*os.File); ok {
-		if w, h, err := term.GetSize(int(file.Fd())); err == nil {
+		if w, h, err := term.GetSize(int(file.Fd())); err == nil && w > 0 && h > 0 {
 			width, height = w, h
 		}
 	}
@@ -2451,6 +2437,20 @@ func (r *AgentRenderer) readKey() (keyPress, error) {
 		return keyPress{Kind: keyEnter}, nil
 	case '\t':
 		return keyPress{Kind: keyTab}, nil
+	case 1:
+		return keyPress{Kind: keyHome}, nil
+	case 5:
+		return keyPress{Kind: keyEnd}, nil
+	case 18:
+		return keyPress{Kind: keyHistory}, nil
+	case 23:
+		return keyPress{Kind: keyEraseWord}, nil
+	case 21:
+		return keyPress{Kind: keyEraseStart}, nil
+	case 11:
+		return keyPress{Kind: keyEraseEnd}, nil
+	case 15:
+		return keyPress{Kind: keyNewline}, nil
 	case 3: // Ctrl-C
 		return keyPress{Kind: keyInterrupt}, nil
 	case 127, 8:
@@ -2493,10 +2493,21 @@ func (r *AgentRenderer) readKey() (keyPress, error) {
 			case 'Z':
 				return keyPress{Kind: keyShiftTab}, nil
 			case '2':
-				if r.readEscapeSequence("00~") {
+				if r.readEscapeSequence("0") {
+					kind, ok := r.readEscByte()
+					if !ok || (kind != '0' && kind != '2') || !r.readEscapeSequence("~") {
+						return keyPress{Kind: keyUnknown}, nil
+					}
 					text, err := r.readBracketedPaste()
 					if err != nil {
 						return keyPress{}, err
+					}
+					if kind == '2' {
+						decoded, err := base64.RawStdEncoding.DecodeString(text)
+						if err != nil {
+							return keyPress{Kind: keyUnknown}, nil
+						}
+						return keyPress{Kind: keyInitialPrompt, Text: string(decoded)}, nil
 					}
 					return keyPress{Kind: keyPaste, Text: text}, nil
 				}
@@ -2516,6 +2527,18 @@ func (r *AgentRenderer) readKey() (keyPress, error) {
 		}
 		return keyPress{Kind: keyEscape}, nil
 	default:
+		if b >= utf8.RuneSelf {
+			if err := r.In.UnreadByte(); err != nil {
+				return keyPress{}, err
+			}
+			ch, n, err := r.In.ReadRune()
+			if err != nil {
+				return keyPress{}, err
+			}
+			if n > 1 && !unicode.IsControl(ch) {
+				return keyPress{Kind: keyPrintable, Rune: ch}, nil
+			}
+		}
 		if b >= 32 && b <= 126 {
 			return keyPress{Kind: keyPrintable, Rune: rune(b)}, nil
 		}
@@ -2549,17 +2572,14 @@ func (r *AgentRenderer) readBracketedPaste() (string, error) {
 }
 
 func (r *AgentRenderer) readEscByte() (byte, bool) {
-	for i := 0; i < 25; i++ {
-		if r.In.Buffered() > 0 {
-			b, err := r.In.ReadByte()
-			if err == nil {
-				return b, true
-			}
+	if r.In.Buffered() == 0 && r.rawIn != nil {
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(r.rawIn.Fd()), Events: unix.POLLIN}}, 75)
+		if err != nil || n == 0 {
 			return 0, false
 		}
-		time.Sleep(time.Millisecond)
 	}
-	return 0, false
+	b, err := r.In.ReadByte()
+	return b, err == nil
 }
 
 func renderPromptValue(value string) string {
@@ -2589,16 +2609,7 @@ func sanitizeComposerText(value string) string {
 		}
 		i++
 	}
-	return stripLeakedControlNotation(b.String())
-}
-
-var leakedControlNotationPattern = regexp.MustCompile(`\^\[\[?[0-9;?]*[A-Za-z~]|\^[A-Z]`)
-
-func stripLeakedControlNotation(value string) string {
-	if value == "" {
-		return ""
-	}
-	return leakedControlNotationPattern.ReplaceAllString(value, "")
+	return b.String()
 }
 
 func (r *AgentRenderer) tickInterval() time.Duration {
@@ -2667,9 +2678,12 @@ func truncateVisible(value string, width int) string {
 			i++
 			continue
 		}
+		if visible+runewidth.RuneWidth(r) > width {
+			break
+		}
 		b.WriteString(value[i : i+size])
 		i += size
-		visible++
+		visible += runewidth.RuneWidth(r)
 	}
 	if strings.Contains(b.String(), "\033[") && !strings.HasSuffix(b.String(), ansiReset) {
 		b.WriteString(ansiReset)
@@ -2703,9 +2717,12 @@ func splitVisiblePrefix(value string, width int) (string, string) {
 			index++
 			continue
 		}
+		if visible+runewidth.RuneWidth(r) > width {
+			break
+		}
 		b.WriteString(value[index : index+size])
 		index += size
-		visible++
+		visible += runewidth.RuneWidth(r)
 	}
 	head := b.String()
 	if strings.Contains(head, "\033[") && !strings.HasSuffix(head, ansiReset) {
@@ -2768,12 +2785,12 @@ func visibleWidth(value string) int {
 			i = end
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(value[i:])
+		ch, size := utf8.DecodeRuneInString(value[i:])
 		if size <= 0 {
 			size = 1
 		}
 		i += size
-		width++
+		width += runewidth.RuneWidth(ch)
 	}
 	return width
 }
@@ -3066,7 +3083,7 @@ func (r *AgentRenderer) transcriptValue(action core.Action, value string) string
 }
 
 func (r *AgentRenderer) transcriptValueLocked(action core.Action, value string) string {
-	if action.InputKind != core.InputSecret || r.secretVisible {
+	if action.InputKind != core.InputSecret {
 		return value
 	}
 	if value == "" {

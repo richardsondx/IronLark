@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/richardsondx/IronLark/internal/ttyinput"
 	"golang.org/x/term"
 )
 
@@ -118,6 +121,9 @@ func (m SessionManager) EnsureWorkspace(ctx context.Context, workspace Workspace
 		return inspected, nil
 	}
 	_ = os.Remove(inspected.SocketPath)
+	if err := m.Store.Save(inspected); err != nil {
+		return workspace, err
+	}
 	pid, err := m.launcher().Launch(inspected, executable, args)
 	if err != nil {
 		return workspace, err
@@ -157,12 +163,18 @@ func (m SessionManager) Attach(ctx context.Context, workspace Workspace) error {
 }
 
 func (m SessionManager) AttachWithPrompt(ctx context.Context, workspace Workspace, initialPrompt string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	workspace, err := m.Inspect(ctx, workspace)
 	if err != nil {
 		return err
 	}
 	if workspace.State != StateLive {
 		return fmt.Errorf("agent workspace %q is stale; run `lk agent` again to start a new session", workspace.Key)
+	}
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return fmt.Errorf("agent attach requires an interactive terminal")
 	}
 	conn, err := m.control().Attach(workspace.SocketPath)
 	if err != nil {
@@ -177,10 +189,6 @@ func (m SessionManager) AttachWithPrompt(ctx context.Context, workspace Workspac
 		return err
 	}
 
-	fd := int(os.Stdin.Fd())
-	if !term.IsTerminal(fd) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return fmt.Errorf("agent attach requires an interactive terminal")
-	}
 	oldState, err := term.MakeRaw(fd)
 	if err != nil {
 		return err
@@ -188,7 +196,7 @@ func (m SessionManager) AttachWithPrompt(ctx context.Context, workspace Workspac
 	defer term.Restore(fd, oldState)
 
 	if strings.TrimSpace(initialPrompt) != "" {
-		if _, err := io.WriteString(conn, initialPrompt+"\r"); err != nil && !isIgnorableAttachIOError(err) {
+		if _, err := io.WriteString(conn, promptFrame(initialPrompt)); err != nil && !isIgnorableAttachIOError(err) {
 			return err
 		}
 	}
@@ -207,18 +215,44 @@ func (m SessionManager) AttachWithPrompt(ctx context.Context, workspace Workspac
 		}
 	}()
 
-	copyErr := make(chan error, 1)
+	defer fmt.Fprint(os.Stdout, "\033[?25h\033[?2004l\033[?1049l")
+	return bridgeTerminal(ctx, conn, os.Stdin, os.Stdout)
+}
+
+// Submit only through the main composer. Never send a synthetic Enter
+// that could accept a pending approval or answer a secret prompt.
+func promptFrame(prompt string) string {
+	return "\x1b[202~" + base64.RawStdEncoding.EncodeToString([]byte(prompt)) + "\x1b[201~"
+}
+
+func bridgeTerminal(ctx context.Context, conn net.Conn, in *os.File, out io.Writer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	inputDone := make(chan error, 1)
 	go func() {
-		_, copyErrValue := io.Copy(conn, os.Stdin)
-		copyErr <- copyErrValue
+		err := ttyinput.Read(in, ctx.Done(), func(data []byte) error {
+			// Ctrl+] detaches the client, leaving the remote agent alive.
+			if i := bytes.IndexByte(data, 29); i >= 0 {
+				if i > 0 {
+					_, _ = conn.Write(data[:i])
+				}
+				return io.EOF
+			}
+			_, err := conn.Write(data)
+			return err
+		})
+		inputDone <- err
+		_ = conn.Close()
 	}()
-	_, stdoutErr := io.Copy(os.Stdout, conn)
-	stdinErr := <-copyErr
-	if stdoutErr != nil && !isIgnorableAttachIOError(stdoutErr) {
-		return stdoutErr
-	}
-	if stdinErr != nil && !isIgnorableAttachIOError(stdinErr) {
-		return stdinErr
+	_, stdoutErr := io.Copy(out, conn)
+	cancel()
+	stdinErr := <-inputDone
+	for _, err := range []error{stdoutErr, stdinErr} {
+		if err != nil && !isIgnorableAttachIOError(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -348,7 +382,7 @@ func isIgnorableAttachIOError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE) {
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	message := strings.ToLower(err.Error())

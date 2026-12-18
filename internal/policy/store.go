@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -25,6 +26,7 @@ type RuleKind string
 
 const (
 	RuleActionType    RuleKind = "action_type"
+	RuleExactCommand  RuleKind = "exact_command"
 	RuleCommandPrefix RuleKind = "command_prefix"
 	RulePathPrefix    RuleKind = "path_prefix"
 )
@@ -202,6 +204,10 @@ func RuleForAction(action core.Action, decision Decision) Rule {
 	case core.ActionRunShell:
 		rule.Kind = RuleCommandPrefix
 		rule.Value = normalizeCommand(action.Command)
+		if decision == DecisionAllow {
+			rule.Kind = RuleExactCommand
+			rule.Value = commandDigest(action)
+		}
 	case core.ActionReadFiles, core.ActionEditFile, core.ActionWriteFile, core.ActionListDir, core.ActionSearchFiles, core.ActionSemanticSearch:
 		rule.Kind = RulePathPrefix
 		rule.Value = normalizePath(firstNonEmpty(action.Path, firstPath(action.Paths)))
@@ -212,6 +218,15 @@ func RuleForAction(action core.Action, decision Decision) Rule {
 	return rule
 }
 
+// Keep literal arguments (which may include credentials) out of the policy file.
+func commandDigest(action core.Action) string {
+	cwd := action.CWD
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(cwd+"\x00"+action.Command+fmt.Sprintf("\x00%t", action.Detach))))
+}
+
 func matchesRule(rule Rule, action core.Action) bool {
 	if rule.Action != "" && rule.Action != string(action.Type) {
 		return false
@@ -219,8 +234,17 @@ func matchesRule(rule Rule, action core.Action) bool {
 	switch rule.Kind {
 	case RuleActionType:
 		return rule.Value == string(action.Type)
+	case RuleExactCommand:
+		return rule.Value == commandDigest(action)
 	case RuleCommandPrefix:
-		return strings.HasPrefix(normalizeCommand(action.Command), rule.Value)
+		normalized := normalizeCommand(action.Command)
+		if rule.Decision == DecisionAllow {
+			// Old generated signatures only retained command names, losing flags,
+			// redirections and targets. Never let one authorize a different write.
+			report, err := NewClassifier(nil).classifyCommand(action.Command)
+			return err == nil && report.Level == core.RiskLow && rule.Value != "" && normalized == rule.Value
+		}
+		return strings.HasPrefix(normalized, rule.Value)
 	case RulePathPrefix:
 		target := normalizePath(firstNonEmpty(action.Path, firstPath(action.Paths)))
 		return strings.HasPrefix(target, rule.Value)

@@ -197,3 +197,23 @@ func TestStoreClearDeleteAndOverride(t *testing.T) {
 		t.Fatalf("expected thread file deleted, stat err=%v", err)
 	}
 }
+
+func TestCommitTurnMergesConcurrentClients(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	done := make(chan error, 2)
+	for _, prompt := range []string{"inspection", "repair"} {
+		go func() {
+			stale := Thread{ID: "shared"}
+			done <- store.CommitTurn(&stale, prompt, core.LLMResponse{Summary: "ok"}, nil, core.CompletionFinished, AppendOptions{ThreadConfig: cfgpkg.DefaultConfig().Thread})
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	thread, err := store.Load("shared")
+	if err != nil || len(thread.Turns) != 2 || thread.Turns[0].UserPrompt == thread.Turns[1].UserPrompt {
+		t.Fatalf("lost a turn: %+v %v", thread, err)
+	}
+}

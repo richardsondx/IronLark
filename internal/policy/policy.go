@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -37,11 +38,6 @@ var (
 		"docker":     {"ps", "logs", "inspect", "images"},
 		"systemctl":  {"status", "show", "is-active", "is-failed", "list-units"},
 		"sed":        {"-n"},
-	}
-	mutatingCommands = []string{
-		"apt", "apt-get", "yum", "dnf", "apk", "pacman", "brew",
-		"systemctl", "service", "chmod", "chown", "useradd", "usermod",
-		"mkdir", "touch", "mv", "cp", "tee", "docker", "kubectl",
 	}
 	highRiskCommands = []string{
 		"rm", "dd", "mkfs", "shutdown", "reboot", "iptables", "ufw",
@@ -89,6 +85,9 @@ func (c *Classifier) Classify(action core.Action, readOnly bool) (core.RiskRepor
 		if err != nil {
 			return core.RiskReport{}, err
 		}
+		if readOnly && action.Detach && report.Level == core.RiskLow {
+			report.Level = core.RiskMedium
+		}
 		if readOnly && report.Level != core.RiskLow {
 			report.Reason = "blocked by read-only mode"
 		}
@@ -119,11 +118,14 @@ func (c *Classifier) Classify(action core.Action, readOnly bool) (core.RiskRepor
 		}, nil
 	case core.ActionCheckpoint:
 		return core.RiskReport{
-			Level:             c.actionPathRisk(action),
+			Level:             core.RiskMedium,
 			RollbackAvailable: true,
 			Reason:            "checkpoint snapshot",
 		}, nil
 	case core.ActionAskUser, core.ActionFinish:
+		if action.Type == core.ActionFinish && action.OutputContent != "" {
+			return core.RiskReport{Level: core.RiskMedium, Reason: "write /app/results.txt"}, nil
+		}
 		return core.RiskReport{
 			Level:  core.RiskLow,
 			Reason: "no system mutation",
@@ -160,84 +162,157 @@ func (c *Classifier) RequiresDoubleConfirm(report core.RiskReport) bool {
 }
 
 func (c *Classifier) classifyCommand(command string) (core.RiskReport, error) {
-	parser := syntax.NewParser()
-	if _, err := parser.Parse(strings.NewReader(command), "command"); err != nil {
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "command")
+	if err != nil {
 		return core.RiskReport{}, fmt.Errorf("parse shell command: %w", err)
 	}
-
-	tokens := strings.Fields(command)
-	if len(tokens) == 0 {
-		return core.RiskReport{Level: core.RiskLow, Reason: "empty command"}, nil
-	}
-
-	report := core.RiskReport{
-		Level:  core.RiskMedium,
-		Reason: "shell command",
+	report := core.RiskReport{Level: core.RiskLow, Reason: "read-only inspection command"}
+	raise := func(level core.RiskLevel, reason string) {
+		if report.Level == core.RiskLow || level == core.RiskHigh {
+			report.Level = level
+			report.Reason = reason
+		}
 	}
 	if isDangerousCommandPattern(command) {
-		report.Level = core.RiskHigh
-		report.Reason = "command matches dangerous execution pattern"
-		return report, nil
+		raise(core.RiskHigh, "command matches dangerous execution pattern")
 	}
-	if strings.Contains(command, ">") || strings.Contains(command, ">>") || strings.Contains(command, "| tee") {
-		report.Level = core.RiskMedium
-		report.Reason = "command writes redirected output"
-	}
-	if tokens[0] == "sudo" {
-		report.NeedsSudo = true
-		tokens = tokens[1:]
-		if len(tokens) == 0 {
-			return report, nil
-		}
-	}
-
-	root := tokens[0]
-	if slices.Contains(highRiskCommands, root) {
-		report.Level = core.RiskHigh
-		report.Reason = "destructive or system-wide command"
-		return report, nil
-	}
-
-	if slices.Contains(mutatingCommands, root) {
-		report.Level = core.RiskMedium
-		report.Reason = "mutating system command"
-		if root == "systemctl" && len(tokens) > 1 && slices.Contains(safeCommands["systemctl"], tokens[1]) {
-			report.Level = core.RiskLow
-			report.Reason = "service inspection"
-		} else if root == "docker" && len(tokens) > 1 && slices.Contains(safeCommands["docker"], tokens[1]) {
-			report.Level = core.RiskLow
-			report.Reason = "container inspection"
-		}
-		return report, nil
-	}
-
-	if allowed, ok := safeCommands[root]; ok {
-		if len(allowed) == 0 {
-			if root == "find" && (strings.Contains(command, "-exec") || strings.Contains(command, "-delete")) {
-				report.Level = core.RiskHigh
-				report.Reason = "find command contains mutating flag"
-				return report, nil
+	// Inspect every stage, including nested commands, so an outer read cannot
+	// downgrade a write or hide a destructive operation.
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.Stmt:
+			if len(n.Redirs) > 0 || n.Background || n.Coprocess {
+				raise(core.RiskMedium, "redirected or asynchronous command")
 			}
-			if root == "sed" && !strings.Contains(command, " -n ") && !strings.HasPrefix(command, "sed -n") {
-				report.Level = core.RiskMedium
-				report.Reason = "sed without -n may mutate files with -i"
-				return report, nil
+			switch cmd := n.Cmd.(type) {
+			case *syntax.BinaryCmd:
+				if cmd.Op != syntax.Pipe {
+					raise(core.RiskMedium, "compound shell command")
+				}
+			case *syntax.CallExpr:
+				if len(cmd.Assigns) > 0 || len(cmd.Args) == 0 {
+					raise(core.RiskMedium, "shell assignment")
+					break
+				}
+				var args []string
+				for _, word := range cmd.Args {
+					arg, ok := staticWord(word.Parts)
+					if !ok {
+						raise(core.RiskMedium, "dynamic shell argument")
+					}
+					args = append(args, arg)
+					if c.touchesSystemPath(arg) {
+						report.TouchesSystemFiles = true
+					}
+					if c.isSensitivePath(arg) {
+						raise(core.RiskMedium, "protected or sensitive argument")
+					}
+				}
+				if args[0] == "sudo" {
+					report.NeedsSudo = true
+					raise(core.RiskMedium, "privileged command")
+					args = args[1:]
+				}
+				if len(args) > 0 {
+					level, reason := inspectionRisk(args)
+					if level != core.RiskLow {
+						raise(level, reason)
+					}
+				}
+			default:
+				raise(core.RiskMedium, "unsupported shell structure")
 			}
-			report.Level = core.RiskLow
-			report.Reason = "read-only inspection command"
-			return report, nil
 		}
-		if len(tokens) > 1 && slices.Contains(allowed, tokens[1]) {
-			report.Level = core.RiskLow
-			report.Reason = "read-only inspection command"
-			return report, nil
-		}
-	}
-
-	if c.touchesSystemPath(command) {
-		report.TouchesSystemFiles = true
-	}
+		return true
+	})
 	return report, nil
+}
+
+func staticWord(parts []syntax.WordPart) (string, bool) {
+	var out strings.Builder
+	for _, part := range parts {
+		switch v := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(v.Value, "\\{}*?[") {
+				return "", false
+			}
+			out.WriteString(v.Value)
+		case *syntax.SglQuoted:
+			if v.Dollar {
+				return "", false
+			}
+			out.WriteString(v.Value)
+		case *syntax.DblQuoted:
+			if v.Dollar {
+				return "", false
+			}
+			arg, ok := staticWord(v.Parts)
+			if !ok {
+				return "", false
+			}
+			out.WriteString(arg)
+		default:
+			return "", false
+		}
+	}
+	return out.String(), true
+}
+
+var sedPrint = regexp.MustCompile("^[0-9]+(,[0-9]+)?p$")
+
+func inspectionRisk(args []string) (core.RiskLevel, string) {
+	root := args[0]
+	if slices.Contains(highRiskCommands, filepath.Base(root)) {
+		return core.RiskHigh, "destructive or system-wide command"
+	}
+	allowed, ok := safeCommands[root]
+	if !ok || len(allowed) > 0 && (len(args) < 2 || !slices.Contains(allowed, args[1])) {
+		return core.RiskMedium, "command outside inspection list"
+	}
+	for _, arg := range args[1:] {
+		switch root {
+		case "ss":
+			if strings.HasPrefix(arg, "-") && (strings.ContainsAny(arg, "KD") || strings.HasPrefix(arg, "--kill") || strings.HasPrefix(arg, "--diag")) {
+				return core.RiskMedium, "socket mutation or diagnostic file"
+			}
+		case "lsof":
+			if strings.HasPrefix(arg, "-") && strings.Contains(arg, "D") {
+				return core.RiskMedium, "device cache control"
+			}
+		case "find":
+			if slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}, arg) {
+				return core.RiskHigh, "find action can execute or write"
+			}
+		case "git":
+			if strings.HasPrefix(arg, "--out") || strings.HasPrefix(arg, "--config-env") || strings.HasPrefix(arg, "--ext-diff") || strings.HasPrefix(arg, "--exec") || strings.HasPrefix(arg, "--open-files-in-pager") {
+				return core.RiskMedium, "git option can write or run a tool"
+			}
+		case "journalctl":
+			if strings.HasPrefix(arg, "--vacuum") || slices.Contains([]string{"--rotate", "--flush", "--sync", "--relinquish-var", "--setup-keys", "--update-catalog"}, arg) || strings.HasPrefix(arg, "--cursor-file") {
+				return core.RiskMedium, "journal maintenance"
+			}
+		case "rg":
+			if strings.HasPrefix(arg, "--pre") || strings.HasPrefix(arg, "--hostname-bin") {
+				return core.RiskMedium, "external search helper"
+			}
+		case "sed":
+			if len(args) < 3 || !sedPrint.MatchString(args[2]) || (arg != "-n" && strings.HasPrefix(arg, "-")) {
+				return core.RiskMedium, "only numeric sed print ranges are inspection"
+			}
+		case "file":
+			if strings.Contains(arg, "C") && strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--compile") {
+				return core.RiskMedium, "file database compilation"
+			}
+		}
+	}
+	if root == "git" && args[1] == "branch" {
+		for _, arg := range args[2:] {
+			if !slices.Contains([]string{"-a", "-r", "-v", "-vv", "--all", "--list", "--show-current", "--remotes"}, arg) {
+				return core.RiskMedium, "branch modification or unknown option"
+			}
+		}
+	}
+	return core.RiskLow, ""
 }
 
 func (c *Classifier) pathRisk(path string) core.RiskLevel {

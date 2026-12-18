@@ -33,6 +33,9 @@ type RuntimeDeps struct {
 }
 
 func (m *Manager) StartWatcher(ctx context.Context, deps RuntimeDeps, query, executable string) (Watcher, int, error) {
+	if deps.Runtime.ReadOnly {
+		return Watcher{}, 0, fmt.Errorf("background automation is disabled in read-only mode")
+	}
 	snapshot, _, err := deps.Graph.EnsureFresh(ctx, graph.ModeLight)
 	if err != nil {
 		return Watcher{}, 0, err
@@ -80,6 +83,9 @@ func (m *Manager) StartWatcher(ctx context.Context, deps RuntimeDeps, query, exe
 }
 
 func (m *Manager) StartRecovery(ctx context.Context, deps RuntimeDeps, goal, executable string) (RecoverySpec, int, error) {
+	if deps.Runtime.ReadOnly {
+		return RecoverySpec{}, 0, fmt.Errorf("background automation is disabled in read-only mode")
+	}
 	snapshot, _, err := deps.Graph.EnsureFresh(ctx, graph.ModeLight)
 	if err != nil {
 		return RecoverySpec{}, 0, err
@@ -127,6 +133,9 @@ func (m *Manager) StartRecovery(ctx context.Context, deps RuntimeDeps, goal, exe
 }
 
 func (m *Manager) StartShellRun(ctx context.Context, deps RuntimeDeps, action core.Action, promotion ShellPromotionReason, executable string) (ShellRunStatus, int, error) {
+	if deps.Runtime.ReadOnly {
+		return ShellRunStatus{}, 0, fmt.Errorf("background automation is disabled in read-only mode")
+	}
 	_ = ctx
 	id := fmt.Sprintf("shell-%d", time.Now().UTC().UnixNano())
 	spec := ShellRunSpec{
@@ -650,17 +659,17 @@ func (m *Manager) RunRecovery(ctx context.Context, deps RuntimeDeps, id string) 
 			incidentID := fmt.Sprintf("incident-%d", time.Now().UTC().UnixNano())
 			evidenceDir, _ := m.captureEvidence(ctx, deps, spec.Entity, incidentID, spec.ID)
 			_ = m.SaveIncident(IncidentRecord{
-				ID:         incidentID,
-				RecoveryID: spec.ID,
-				EntityID:   spec.Entity.ID,
-				Target:     spec.Entity.DisplayName,
-				Kind:       "recovery",
-				Status:     "open",
-				Summary:    diagnosis.Summary,
-				Hypothesis: diagnosis.Hypothesis,
+				ID:          incidentID,
+				RecoveryID:  spec.ID,
+				EntityID:    spec.Entity.ID,
+				Target:      spec.Entity.DisplayName,
+				Kind:        "recovery",
+				Status:      "open",
+				Summary:     diagnosis.Summary,
+				Hypothesis:  diagnosis.Hypothesis,
 				EvidenceDir: evidenceDir,
-				Notes:      diagnosis.Reasons,
-				StartedAt:  time.Now().UTC(),
+				Notes:       diagnosis.Reasons,
+				StartedAt:   time.Now().UTC(),
 			})
 			return m.SaveRecoveryState(spec.ID, state)
 		}
@@ -842,11 +851,11 @@ func diagnose(report ProbeReport, evidence string) Diagnosis {
 	report.DependencyDown = strings.Contains(lower, "connection refused") || strings.Contains(lower, "no route to host") || strings.Contains(lower, "dial tcp") || strings.Contains(lower, "name resolution")
 
 	diagnosis := Diagnosis{
-		Hypothesis:      "unknown",
-		Summary:         "incident needs manual investigation",
-		RestartAllowed:  false,
-		ResourceBlocker: report.DiskPressure || report.OOMDetected || report.PortConflict,
-		ConfigBlocker:   report.ConfigError,
+		Hypothesis:        "unknown",
+		Summary:           "incident needs manual investigation",
+		RestartAllowed:    false,
+		ResourceBlocker:   report.DiskPressure || report.OOMDetected || report.PortConflict,
+		ConfigBlocker:     report.ConfigError,
 		DependencyBlocker: report.DependencyDown,
 	}
 	switch {

@@ -14,6 +14,8 @@ import (
 )
 
 type Workspace struct {
+	NoContext      bool      `json:"no_context,omitempty"`
+	ReadOnly       bool      `json:"read_only,omitempty"`
 	Key            string    `json:"key"`
 	User           string    `json:"user"`
 	Host           string    `json:"host"`
@@ -58,10 +60,25 @@ func DefaultSessionPrefix(prefix string) string {
 }
 
 func BuildWorkspace(prefix, storeDir, user, host, cwd, threadID string) Workspace {
+	return BuildScopedWorkspace(prefix, storeDir, user, host, cwd, threadID, false, false, "")
+}
+
+func BuildScopedWorkspace(prefix, storeDir, user, host, cwd, threadID string, readOnly, noContext bool, scope string) Workspace {
 	key := WorkspaceKey(host, cwd)
+	if scope != "" {
+		key = WorkspaceKey(host+"|"+scope, cwd)
+	}
+	if noContext {
+		key += "-nc"
+	}
+	if readOnly {
+		key += "-ro"
+	}
 	sessionID := fmt.Sprintf("%s-%s", DefaultSessionPrefix(prefix), key)
 	return Workspace{
 		Key:        key,
+		ReadOnly:   readOnly,
+		NoContext:  noContext,
 		User:       user,
 		Host:       host,
 		CWD:        filepath.Clean(cwd),
@@ -115,7 +132,19 @@ func (s Store) Save(workspace Workspace) error {
 	if err != nil {
 		return fmt.Errorf("encode agent workspace: %w", err)
 	}
-	return os.WriteFile(filepath.Join(s.Dir, workspace.Key+".json"), data, 0o600)
+	tmp, err := os.CreateTemp(s.Dir, ".workspace-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(s.Dir, workspace.Key+".json"))
 }
 
 func (s Store) Delete(key string) error {

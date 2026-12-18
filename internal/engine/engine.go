@@ -232,15 +232,14 @@ func (e *Engine) RunTask(ctx context.Context, prompt string, stdin []byte, mode 
 		return err
 	}
 	if threadState != nil {
-		*threadState = e.Threads.AppendTurn(*threadState, prompt, core.LLMResponse{
+		if err := e.Threads.CommitTurn(threadState, prompt, core.LLMResponse{
 			Summary:  finalResponse.Summary,
 			Findings: record.Findings,
 			Actions:  record.Actions,
 		}, record.Results, finalStatus, threads.AppendOptions{
 			ResultCharLimit: e.Runtime.Config.Thread.MaxResultChars,
 			ThreadConfig:    e.Runtime.Config.Thread,
-		})
-		if err := e.Threads.Save(*threadState); err != nil {
+		}); err != nil {
 			return err
 		}
 		e.warnContextUsage(*threadState, threadRef.Source)
@@ -267,6 +266,12 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 	}
 
 	var history []core.ConversationMessage
+	if threadState != nil {
+		history = threads.PromptMessages(*threadState, threads.PromptOptions{RecentTurns: e.Runtime.Config.Thread.RecentTurns})
+		e.warnContextUsage(*threadState, threadRef.Source)
+	} else {
+		e.Renderer.SetContextUsage(0, e.Runtime.Config.Thread.MaxTokens)
+	}
 	if initialPrompt != "" {
 		if err := e.runChatPrompt(ctx, initialPrompt, stdin, &history, &record, threadState, threadRef); err != nil {
 			if errors.Is(err, errTurnStopped) {
@@ -325,6 +330,7 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 						continue
 					}
 					e.Runtime.ApprovalMode = mode
+					record.ApprovalMode = mode
 					e.Renderer.SetApproval(mode)
 					e.Renderer.Message(fmt.Sprintf("Approval mode set to: %s", e.Runtime.ApprovalMode))
 				} else {
@@ -350,6 +356,7 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 			case "/model":
 				if len(args) > 0 {
 					e.Runtime.Model = args[0]
+					record.Model = e.Runtime.Model
 					e.Executor.ProviderModel = e.Runtime.Model
 					e.Renderer.SetModelContext(
 						e.Runtime.ProviderName,
@@ -367,42 +374,25 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 				continue
 			case "/provider":
 				if len(args) > 0 {
-					e.Runtime.ProviderName = args[0]
-
-					// Re-initialize provider
-					if providerCfg, err := e.Runtime.ProviderConfig(); err == nil {
-						if apiKey, keyErr := e.Runtime.APIKey(); keyErr == nil {
-							if providerCfg.Type == "openai-compatible" {
-								if e.Runtime.ProviderName == "openai" {
-									e.Provider = provider.OpenAIResponsesFactory{}.New(providerCfg.BaseURL, apiKey, providerCfg.Headers)
-								} else {
-									e.Provider = provider.OpenAICompatibleFactory{}.New(providerCfg.BaseURL, apiKey, providerCfg.Headers)
-								}
-								e.Executor.Provider = e.Provider
-								e.Executor.ProviderModel = e.Runtime.Model
-								e.Renderer.SetModelContext(
-									e.Runtime.ProviderName,
-									e.Runtime.Model,
-									models.SuggestedForProvider(e.Runtime.Config, e.Runtime.ProviderName),
-								)
-								e.Renderer.Message(fmt.Sprintf("Provider set to: %s", e.Runtime.ProviderName))
-							} else {
-								e.Renderer.Message(fmt.Sprintf("Provider %s uses an unsupported type: %s", e.Runtime.ProviderName, providerCfg.Type))
-							}
-						} else {
-							e.Renderer.Message(fmt.Sprintf("Failed to get API key for provider: %v", keyErr))
-						}
-					} else {
-						e.Renderer.Message(fmt.Sprintf("Provider error: %v", err))
+					if err := e.switchProvider(args[0]); err != nil {
+						e.Renderer.Message(fmt.Sprintf("Provider unchanged (%s). %v", e.Runtime.ProviderName, err))
+						continue
 					}
-				} else {
-					e.Renderer.Message(fmt.Sprintf("Current provider: %s. Use /provider <name> to change.", e.Runtime.ProviderName))
+					record.Provider, record.Model = e.Runtime.ProviderName, e.Runtime.Model
 				}
+				e.Renderer.Message(fmt.Sprintf("Provider %s · model %s", e.Runtime.ProviderName, e.Runtime.Model))
+				continue
+			case "/status":
+				thread := "off"
+				if threadState != nil {
+					thread = fmt.Sprintf("%s · %d saved turns · ~%d tokens", threadState.ID, len(threadState.Turns), threadState.EstimatedTokens)
+				}
+				e.Renderer.Message(fmt.Sprintf("Workspace  %s\nProvider   %s · %s\nExecution  %s · approval %s · read-only %t\nThread     %s\nSession    %d requests · %d results", e.Runtime.WorkingDir, e.Runtime.ProviderName, e.Runtime.Model, e.Runtime.Interaction, e.Runtime.ApprovalMode, e.Runtime.ReadOnly, thread, record.RequestCount, len(record.Results)))
 				continue
 			case "/clear":
 				history = nil
 				e.Renderer.ClearScreen()
-				e.Renderer.Message("Chat history cleared. Starting fresh.")
+				e.Renderer.Message("Cleared this chat view and active messages. Saved thread history remains on disk.")
 				continue
 			case "/ops":
 				if e.Ops == nil {
@@ -472,7 +462,7 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 				record.FinishedAt = time.Now().UTC()
 				return e.Sessions.Save(record)
 			case "/help":
-				e.Renderer.Message("Available slash commands:\n  /mode [name]      - Get or set execute-first / plan-first\n  /approval [name]  - Get or set confirm / auto-safe / agent / suggest\n  /secret [state]   - Get or set secret input visibility\n  /model [name]     - Get or set the current model\n  /provider [name]  - Get or set the current provider\n  /ops              - Show watcher and recovery activity\n  /watch <query>    - Start a background watcher\n  /recover <goal>   - Start a background recovery run\n  /clear            - Clear the conversation history\n  /help             - Show this menu\n  /exit             - Exit the agent session")
+				e.Renderer.Message("Available slash commands:\n  /status           - Inspect model, thread, permissions and usage\n  /mode [name]      - Get or set execute-first / plan-first\n  /approval [name]  - Get or set confirm / auto-safe / agent / suggest\n  /secret [state]   - Get or set secret input visibility\n  /model [name]     - Get or set the current model\n  /provider [name]  - Get or set the current provider\n  /ops              - Show watcher and recovery activity\n  /watch <query>    - Start a background watcher\n  /recover <goal>   - Start a background recovery run\n  /clear            - Clear the conversation history\n  /help             - Show this menu\n  /exit             - Exit the agent session")
 				continue
 			default:
 				e.Renderer.Message(fmt.Sprintf("Unknown command: %s. Type /help for a list of commands.", cmd))
@@ -497,6 +487,37 @@ func (e *Engine) RunChat(ctx context.Context, initialPrompt string, stdin []byte
 			continue
 		}
 	}
+}
+
+// Validate a candidate before replacing either client. A failed switch must
+// leave the displayed provider and the actual request destination in sync.
+func (e *Engine) switchProvider(name string) error {
+	next := e.Runtime
+	next.ProviderName = name
+	cfg, err := next.ProviderConfig()
+	if err != nil {
+		return err
+	}
+	if cfg.Type != "openai-compatible" {
+		return fmt.Errorf("unsupported provider type %q", cfg.Type)
+	}
+	key, err := next.APIKey()
+	if err != nil {
+		return err
+	}
+	if name != e.Runtime.ProviderName && cfg.DefaultModel != "" {
+		next.Model = cfg.DefaultModel
+	}
+	var client provider.Client
+	if name == "openai" {
+		client = provider.OpenAIResponsesFactory{}.New(cfg.BaseURL, key, cfg.Headers)
+	} else {
+		client = provider.OpenAICompatibleFactory{}.New(cfg.BaseURL, key, cfg.Headers)
+	}
+	e.Runtime, e.Provider = next, client
+	e.Executor.Provider, e.Executor.ProviderModel = client, next.Model
+	e.Renderer.SetModelContext(name, next.Model, models.SuggestedForProvider(next.Config, name))
+	return nil
 }
 
 func isChatInputClosedError(err error) bool {
@@ -730,11 +751,10 @@ func (e *Engine) runChatPrompt(ctx context.Context, prompt string, stdin []byte,
 		return err
 	}
 	if threadState != nil {
-		*threadState = e.Threads.AppendTurn(*threadState, prompt, finalResponse, allResults, finalStatus, threads.AppendOptions{
+		if err := e.Threads.CommitTurn(threadState, prompt, finalResponse, allResults, finalStatus, threads.AppendOptions{
 			ResultCharLimit: e.Runtime.Config.Thread.MaxResultChars,
 			ThreadConfig:    e.Runtime.Config.Thread,
-		})
-		if err := e.Threads.Save(*threadState); err != nil {
+		}); err != nil {
 			return err
 		}
 		e.warnContextUsage(*threadState, threadRef.Source)
@@ -826,7 +846,7 @@ func (e *Engine) executeTurnWithNarrator(ctx context.Context, response core.LLMR
 		}
 		previews = append(previews, report)
 		resolutions = append(resolutions, resolution)
-		if e.actionNeedsApproval(action, report, resolution) {
+		if !(e.Runtime.ReadOnly && report.Level != core.RiskLow) && e.actionNeedsApproval(action, report, resolution) {
 			needApproval = true
 		}
 	}
@@ -856,7 +876,7 @@ func (e *Engine) executeTurnWithNarrator(ctx context.Context, response core.LLMR
 		case "2":
 			strategy = "step"
 		case "3", "4":
-			return nil, true, nil
+			return nil, true, errTurnStopped
 		default:
 			return nil, true, nil
 		}
@@ -929,6 +949,9 @@ func (e *Engine) executeTurnWithNarrator(ctx context.Context, response core.LLMR
 		}
 
 		result, stop, err := e.executeAction(ctx, action, report, resolution, strategy, e.Runtime.ReadOnly, e.Runtime.Interaction == core.InteractionExecuteFirst, narrator)
+		if err != nil && result.Action.Type == "" {
+			return results, true, err
+		}
 		if !stop {
 			results = append(results, result)
 		}
@@ -968,7 +991,11 @@ func (e *Engine) executeTurnWithNarrator(ctx context.Context, response core.LLMR
 			if narrator != nil {
 				e.narrate(narrator.verificationStarted(action))
 			}
-			result, stop, err := e.executeAction(ctx, action, report, resolution, strategy, e.Runtime.ReadOnly, false, narrator)
+			// Verification commands were not part of the action plan the user approved.
+			result, stop, err := e.executeAction(ctx, action, report, resolution, "step", e.Runtime.ReadOnly, false, narrator)
+			if err != nil && result.Action.Type == "" {
+				return results, true, err
+			}
 			if !stop {
 				results = append(results, result)
 			}
@@ -1080,6 +1107,13 @@ func isAskUserAllowed(action core.Action) bool {
 }
 
 func (e *Engine) executeAction(ctx context.Context, action core.Action, report core.RiskReport, resolution policy.Resolution, strategy string, readOnly bool, showProgress bool, narrator *turnNarrator) (core.ActionResult, bool, error) {
+	if readOnly && report.Level != core.RiskLow {
+		result := core.ActionResult{Action: action, Risk: report, Skipped: true, Summary: "blocked by read-only mode"}
+		if !e.Runtime.JSONOutput {
+			e.Renderer.Result(result)
+		}
+		return result, false, nil
+	}
 	if resolution.Match.Matched && resolution.Match.Decision == policy.DecisionDeny {
 		result := core.ActionResult{
 			Action:   action,
@@ -1119,7 +1153,7 @@ func (e *Engine) executeAction(ctx context.Context, action core.Action, report c
 		case core.ApprovalDecisionDenyOnce:
 			approved = false
 		case core.ApprovalDecisionCancel:
-			return core.ActionResult{}, true, nil
+			return core.ActionResult{}, true, errTurnStopped
 		default:
 			approved = false
 		}
@@ -1251,8 +1285,15 @@ func resolveTurnBudget(soft, hard int) turnBudget {
 }
 
 func (t *completionTracker) decideContinuation(response core.LLMResponse, results []core.ActionResult, stop, failureLimitHit bool, turnUsed int) continuationDecision {
-	finishSeen := responseHasFinishAction(response)
-	if finishSeen {
+	if responseHasFinishAction(response) {
+		if hasErrors(results) {
+			return continuationDecision{Status: core.CompletionFailed}
+		}
+		for _, result := range results {
+			if result.Skipped {
+				return continuationDecision{Status: core.CompletionIncompleteNoProgress}
+			}
+		}
 		return continuationDecision{Status: core.CompletionFinished}
 	}
 	if blockedByUserInput(response, results, stop) {
@@ -1265,7 +1306,7 @@ func (t *completionTracker) decideContinuation(response core.LLMResponse, result
 		return continuationDecision{Status: core.CompletionFailed}
 	}
 	if turnUsed >= t.budget.Hard {
-		if t.executedActions {
+		if t.executedActions || len(results) > 0 {
 			return continuationDecision{Status: core.CompletionIncompleteMaxTurns, AnnounceHardCap: true}
 		}
 		return continuationDecision{Status: core.CompletionFinished}
@@ -1275,20 +1316,16 @@ func (t *completionTracker) decideContinuation(response core.LLMResponse, result
 	if executedTool {
 		progress := !t.executedActions || actionKey != t.lastActionKey || resultKey != t.lastResultKey || stage != t.lastStage
 		t.executedActions = true
-		if turnUsed >= t.budget.Soft {
-			if progress {
-				t.noProgressStreak = 0
-			} else {
-				t.noProgressStreak++
-			}
-		} else {
+		if progress {
 			t.noProgressStreak = 0
+		} else {
+			t.noProgressStreak++
 		}
 		t.lastActionKey = actionKey
 		t.lastResultKey = resultKey
 		t.lastReplyKey = ""
 		t.lastStage = stage
-		if turnUsed >= t.budget.Soft && t.noProgressStreak >= 2 {
+		if t.noProgressStreak >= 2 {
 			return continuationDecision{Status: core.CompletionIncompleteNoProgress}
 		}
 		msg := buildContinuationMessage(results)
@@ -1304,6 +1341,14 @@ func (t *completionTracker) decideContinuation(response core.LLMResponse, result
 	}
 
 	if len(results) > 0 {
+		last := results[len(results)-1]
+		if last.Skipped && last.Action.Type != core.ActionAskUser {
+			key := "skipped|" + string(last.Action.Type) + "|" + last.Action.Command + "|" + last.Action.Path + "|" + last.Summary
+			if key == t.lastReplyKey {
+				return continuationDecision{Status: core.CompletionIncompleteNoProgress}
+			}
+			t.lastReplyKey = key
+		}
 		msg := buildContinuationMessage(results)
 		return continuationDecision{
 			Continue:     true,
@@ -1313,17 +1358,11 @@ func (t *completionTracker) decideContinuation(response core.LLMResponse, result
 
 	if t.executedActions && len(response.Actions) == 0 && len(response.Verification) == 0 && !response.NeedsUserInput {
 		replyKey := strings.TrimSpace(response.Summary) + "|" + strings.Join(response.Findings, "|")
-		if turnUsed >= t.budget.Soft {
-			if replyKey == t.lastReplyKey {
-				t.noProgressStreak++
-			} else {
-				t.noProgressStreak = 0
-			}
-		}
-		t.lastReplyKey = replyKey
-		if turnUsed >= t.budget.Soft && t.noProgressStreak >= 2 {
+		// One explicit finish reminder is enough for an identical answer.
+		if replyKey == t.lastReplyKey {
 			return continuationDecision{Status: core.CompletionIncompleteNoProgress}
 		}
+		t.lastReplyKey = replyKey
 		msg := explicitFinishContinuationMessage(response)
 		decision := continuationDecision{
 			Continue:     true,
@@ -1405,7 +1444,7 @@ func synthesizedClosingResponse(status core.CompletionStatus, response core.LLMR
 		}
 	case core.CompletionFailed:
 		return core.LLMResponse{
-			Summary: fmt.Sprintf("I stopped before completion because repeated action failures prevented further progress. Latest failure: %s. Next required step: %s.", latestText, nextStep),
+			Summary: fmt.Sprintf("I stopped because an action failed. Latest failure: %s. Next required step: %s.", latestText, nextStep),
 		}
 	case core.CompletionBackgroundContinuing:
 		if latest != nil && latest.BackgroundRunID != "" {
@@ -1627,7 +1666,7 @@ func fingerprintExecutedResults(results []core.ActionResult) (string, string, st
 		}
 		actionTarget := firstNonEmpty(result.Action.Path, firstPath(result.Action.Paths), result.Action.Query, result.Action.Pattern, result.Action.Command, result.Action.Title)
 		actionParts = append(actionParts, string(result.Action.Type)+"|"+actionTarget)
-		resultParts = append(resultParts, firstNonEmpty(result.Summary, result.Error, result.Stdout, result.Stderr))
+		resultParts = append(resultParts, fmt.Sprintf("%d|%q|%q|%q|%q", result.ExitCode, result.Summary, result.Error, result.Stdout, result.Stderr))
 	}
 	if len(actionParts) == 0 {
 		return "", "", "", false

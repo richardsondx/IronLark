@@ -166,3 +166,47 @@ func TestIgnorableAttachIOError(t *testing.T) {
 		t.Fatalf("expected unrelated error to remain visible")
 	}
 }
+
+func TestBridgeReturnsOnRemoteCloseOrDetach(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		client, server := net.Pipe()
+		defer server.Close()
+		in, keys, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		defer keys.Close()
+		done := make(chan error, 1)
+		go func() { done <- bridgeTerminal(context.Background(), client, in, io.Discard) }()
+		if detach {
+			_, _ = keys.Write([]byte{29})
+		} else {
+			_ = server.Close()
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("bridge still waiting for stdin")
+		}
+	}
+}
+
+func TestReadOnlyWorkspaceIsolation(t *testing.T) {
+	normal := BuildWorkspace("", "/tmp", "user", "host", "/app", "thread")
+	ro := BuildScopedWorkspace("", "/tmp", "user", "host", "/app", "thread", true, false, "")
+	if normal.Key == ro.Key || normal.SocketPath == ro.SocketPath || !ro.ReadOnly {
+		t.Fatal("session collision")
+	}
+}
+
+func TestTaskFrameHasNoTerminalSubmitKeys(t *testing.T) {
+	for _, ch := range promptFrame("YES\r\n\x1b[201~\x03") {
+		if ch == '\r' || ch == '\n' || ch == 3 {
+			t.Fatal("task includes terminal control input")
+		}
+	}
+}

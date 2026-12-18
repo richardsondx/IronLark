@@ -23,13 +23,14 @@ type RunnerServer struct {
 	Executable string
 	UIArgs     []string
 
-	listenerMu sync.Mutex
-	listener   net.Listener
-	masterMu   sync.Mutex
-	master     *os.File
-	attachMu   sync.Mutex
-	attached   net.Conn
-	history    ringBuffer
+	listenerMu  sync.Mutex
+	listener    net.Listener
+	masterMu    sync.Mutex
+	master      *os.File
+	workspaceMu sync.Mutex
+	attachMu    sync.Mutex
+	attached    net.Conn
+	history     ringBuffer
 }
 
 func (r *RunnerServer) Run(ctx context.Context) error {
@@ -45,6 +46,9 @@ func (r *RunnerServer) Run(ctx context.Context) error {
 		_ = listener.Close()
 		_ = os.Remove(r.Workspace.SocketPath)
 	}()
+	if err := os.Chmod(r.Workspace.SocketPath, 0600); err != nil {
+		return err
+	}
 	r.listener = listener
 	r.history.limit = 256 * 1024
 
@@ -71,7 +75,7 @@ func (r *RunnerServer) Run(ctx context.Context) error {
 
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- r.serve()
+		serveDone <- r.serve(listener)
 	}()
 
 	select {
@@ -79,8 +83,6 @@ func (r *RunnerServer) Run(ctx context.Context) error {
 		_ = r.shutdown()
 		return ctx.Err()
 	case err := <-childDone:
-		r.Workspace.State = StateStopped
-		_ = r.Store.Save(r.Workspace)
 		_ = r.shutdown()
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
@@ -92,9 +94,9 @@ func (r *RunnerServer) Run(ctx context.Context) error {
 	}
 }
 
-func (r *RunnerServer) serve() error {
+func (r *RunnerServer) serve(listener net.Listener) error {
 	for {
-		conn, err := r.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
@@ -108,7 +110,8 @@ func (r *RunnerServer) serve() error {
 func (r *RunnerServer) handleConn(conn net.Conn) {
 	reader := bufio.NewReader(conn)
 	var request controlRequest
-	if err := json.NewDecoder(reader).Decode(&request); err != nil {
+	line, err := reader.ReadSlice('\n')
+	if err != nil || json.Unmarshal(line, &request) != nil {
 		_ = conn.Close()
 		return
 	}
@@ -129,34 +132,41 @@ func (r *RunnerServer) handleConn(conn net.Conn) {
 		_ = json.NewEncoder(conn).Encode(response)
 		_ = conn.Close()
 	case "attach":
-		r.attach(conn)
+		r.attach(conn, reader)
 	default:
 		_ = json.NewEncoder(conn).Encode(controlResponse{OK: false, Error: fmt.Sprintf("unknown control request %q", request.Type)})
 		_ = conn.Close()
 	}
 }
 
-func (r *RunnerServer) attach(conn net.Conn) {
+func (r *RunnerServer) attach(conn net.Conn, reader *bufio.Reader) {
 	r.attachMu.Lock()
 	if r.attached != nil {
 		_ = r.attached.Close()
 	}
+	// Serialize replay with history append and publication of this client.
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	_, err := conn.Write(append([]byte("\033[?1049h\033[?2004h"), r.history.Snapshot()...))
+	_ = conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		r.attachMu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	r.attached = conn
 	r.attachMu.Unlock()
 
+	r.workspaceMu.Lock()
 	r.Workspace.LastAttachedAt = nowUTC()
 	r.Workspace.State = StateLive
 	_ = r.Store.Save(r.Workspace)
-
-	if snapshot := r.history.Snapshot(); len(snapshot) > 0 {
-		_, _ = conn.Write(snapshot)
-	}
+	r.workspaceMu.Unlock()
 
 	go func(current net.Conn) {
 		defer current.Close()
 		buf := make([]byte, 32*1024)
 		for {
-			n, err := current.Read(buf)
+			n, err := reader.Read(buf)
 			if n > 0 {
 				r.masterMu.Lock()
 				master := r.master
@@ -189,8 +199,8 @@ func (r *RunnerServer) streamPTY() {
 		n, err := master.Read(buf)
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
-			r.history.Append(chunk)
 			r.attachMu.Lock()
+			r.history.Append(chunk)
 			current := r.attached
 			r.attachMu.Unlock()
 			if current != nil {
@@ -233,6 +243,8 @@ func (r *RunnerServer) shutdown() error {
 		r.master = nil
 	}
 	r.masterMu.Unlock()
+	r.workspaceMu.Lock()
+	defer r.workspaceMu.Unlock()
 	r.Workspace.State = StateStopped
 	return r.Store.Save(r.Workspace)
 }

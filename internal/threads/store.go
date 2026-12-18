@@ -16,6 +16,7 @@ import (
 	cfgpkg "github.com/richardsondx/IronLark/internal/config"
 	"github.com/richardsondx/IronLark/internal/core"
 	"github.com/richardsondx/IronLark/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 type ScopeMode string
@@ -227,9 +228,47 @@ func (s Store) Save(thread Thread) error {
 	if err != nil {
 		return fmt.Errorf("marshal thread: %w", err)
 	}
-	if err := os.WriteFile(s.threadPath(thread.ID), data, 0o600); err != nil {
-		return fmt.Errorf("write thread: %w", err)
+	tmp, err := os.CreateTemp(s.Dir, ".thread-*")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.threadPath(thread.ID))
+}
+
+// CommitTurn serializes the read-modify-write across detached and one-shot
+// clients. The model can take minutes to respond, so never save its stale copy.
+func (s Store) CommitTurn(thread *Thread, prompt string, response core.LLMResponse, results []core.ActionResult, status core.CompletionStatus, opts AppendOptions) error {
+	if err := os.MkdirAll(s.Dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(s.threadPath(thread.ID)+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	latest, err := s.Load(thread.ID)
+	if err != nil {
+		return err
+	}
+	if latest.CreatedAt.IsZero() {
+		latest = *thread
+	}
+	latest = s.AppendTurn(latest, prompt, response, results, status, opts)
+	if err := s.Save(latest); err != nil {
+		return err
+	}
+	*thread = latest
 	return nil
 }
 

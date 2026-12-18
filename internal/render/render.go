@@ -41,6 +41,7 @@ type Renderer struct {
 	Color bool
 	rawIn *os.File
 
+	secretVisible   bool
 	streamingActive bool
 	streamStdout    bool
 	streamStderr    bool
@@ -311,9 +312,14 @@ func (r *Renderer) SetOpsSummary(summary string) {}
 
 func (r *Renderer) SetContextUsage(used, max int) {}
 
-func (r *Renderer) SetSecretVisibility(visible bool) {}
+func (r *Renderer) SetSecretVisibility(visible bool) { r.secretVisible = visible }
 
-func (r *Renderer) SecretVisibility() string { return "visible" }
+func (r *Renderer) SecretVisibility() string {
+	if r.secretVisible {
+		return "visible"
+	}
+	return "hidden"
+}
 
 func (r *Renderer) ClearScreen() {}
 
@@ -479,7 +485,7 @@ func (r *Renderer) readLine(prefix string) (string, error) {
 	fmt.Fprint(r.Out, prefix)
 	line, err := r.In.ReadString('\n')
 	if err != nil {
-		if err == io.EOF {
+		if err == io.EOF && line != "" {
 			return strings.TrimSpace(line), nil
 		}
 		return "", err
@@ -674,6 +680,12 @@ func (r *Renderer) readUserInputAction(action core.Action) (string, core.InputRe
 }
 
 func (r *Renderer) readSecretLine(prefix string) (string, error) {
+	if !r.secretVisible && r.rawIn != nil && term.IsTerminal(int(r.rawIn.Fd())) {
+		fmt.Fprint(r.Out, prefix)
+		line, err := term.ReadPassword(int(r.rawIn.Fd()))
+		fmt.Fprintln(r.Out)
+		return string(line), err
+	}
 	return r.readLine(prefix)
 }
 

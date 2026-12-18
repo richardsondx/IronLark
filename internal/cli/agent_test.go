@@ -59,3 +59,10 @@ func TestAgentRunnerCommandKeepsInitialPromptOutOfRunnerArgs(t *testing.T) {
 		t.Fatalf("expected initial prompt to be injected after attach, got args %#v", args)
 	}
 }
+
+func TestReadOnlyRunner(t *testing.T) {
+	_, args, err := agentRunnerCommand(&rootFlags{readOnly: true}, agent.Workspace{Key: "test"}, false)
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--read-only") {
+		t.Fatalf("read-only lost: %v %v", args, err)
+	}
+}

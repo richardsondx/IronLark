@@ -12,12 +12,12 @@ import (
 	"syscall"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/richardsondx/IronLark/internal/agent"
 	"github.com/richardsondx/IronLark/internal/app"
 	"github.com/richardsondx/IronLark/internal/models"
 	"github.com/richardsondx/IronLark/internal/render"
-	"github.com/richardsondx/IronLark/internal/sessions"
 	"github.com/richardsondx/IronLark/internal/threads"
 )
 
@@ -54,6 +54,12 @@ func newAgentAttachCommand(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			manager := agent.SessionManager{Store: application.Agents}
+			if flags.noContext && !workspace.NoContext {
+				return fmt.Errorf("workspace has context enabled. Start a separate session with lk agent --no-context")
+			}
+			if flags.readOnly && !workspace.ReadOnly {
+				return fmt.Errorf("workspace is writable. Start a separate session with lk agent --read-only")
+			}
 			return manager.Attach(cmd.Context(), workspace)
 		},
 	}
@@ -180,24 +186,7 @@ func newAgentRunnerCommand(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			uiArgs := []string{"agent", "__agent-ui", "--workspace", workspace.Key, "--thread", workspace.ThreadID}
-			if strings.TrimSpace(flags.provider) != "" {
-				uiArgs = append(uiArgs, "--provider", flags.provider)
-			}
-			if strings.TrimSpace(flags.model) != "" {
-				uiArgs = append(uiArgs, "--model", flags.model)
-			}
-			if strings.TrimSpace(flags.profile) != "" {
-				uiArgs = append(uiArgs, "--profile", flags.profile)
-			}
-			if strings.TrimSpace(flags.approval) != "" {
-				uiArgs = append(uiArgs, "--approval", flags.approval)
-			}
-			if strings.TrimSpace(flags.color) != "" {
-				uiArgs = append(uiArgs, "--color", flags.color)
-			}
-			if welcomeBack {
-				uiArgs = append(uiArgs, "--welcome-back")
-			}
+			uiArgs = appendAgentFlags(uiArgs, flags, welcomeBack)
 			runner := agent.RunnerServer{
 				Store:      application.Agents,
 				Workspace:  workspace,
@@ -224,7 +213,11 @@ func runAgentWorkspace(ctx context.Context, flags *rootFlags, initialPrompt stri
 	if err != nil {
 		return err
 	}
-	workspace := agent.BuildWorkspace(application.Runtime.Config.Agent.SessionPrefix, application.Loaded.Paths.AgentDir, userName, host, application.Runtime.WorkingDir, ref.ThreadID)
+	scope := strings.TrimSpace(flags.threadID)
+	if flags.newThread {
+		scope = ref.ThreadID
+	}
+	workspace := agent.BuildScopedWorkspace(application.Runtime.Config.Agent.SessionPrefix, application.Loaded.Paths.AgentDir, userName, host, application.Runtime.WorkingDir, ref.ThreadID, flags.readOnly, flags.noContext, scope)
 	hadExistingWorkspace := false
 	if existing, err := application.Agents.Load(workspace.Key); err == nil && existing.Key != "" {
 		hadExistingWorkspace = true
@@ -254,7 +247,7 @@ func runAgentWorkspace(ctx context.Context, flags *rootFlags, initialPrompt stri
 		}
 		_ = manager.Stop(ctx, workspace)
 		_ = application.Agents.Delete(workspace.Key)
-		workspace = agent.BuildWorkspace(application.Runtime.Config.Agent.SessionPrefix, application.Loaded.Paths.AgentDir, userName, host, application.Runtime.WorkingDir, workspace.ThreadID)
+		workspace = agent.BuildScopedWorkspace(application.Runtime.Config.Agent.SessionPrefix, application.Loaded.Paths.AgentDir, userName, host, application.Runtime.WorkingDir, workspace.ThreadID, flags.readOnly, flags.noContext, scope)
 		workspace, err = manager.EnsureWorkspace(ctx, workspace, executable, runnerArgs)
 		if err != nil {
 			if isAgentStartTimeout(err) {
@@ -282,9 +275,26 @@ func runAgentUI(ctx context.Context, application *app.App, workspace agent.Works
 	if err := os.Chdir(workspace.CWD); err != nil {
 		return err
 	}
-	recentPrompts := recentAgentPrompts(application.Sessions)
+	// Keep the PTY in raw mode between consecutive prompts. Otherwise the
+	// kernel may echo typeahead or consume Ctrl+R while a status frame paints.
+	if fd := int(os.Stdin.Fd()); term.IsTerminal(fd) {
+		previous, err := term.MakeRaw(fd)
+		if err != nil {
+			return err
+		}
+		defer term.Restore(fd, previous)
+	}
+	var recentPrompts []string
+	if !application.Runtime.NoContext && application.Runtime.Config.Thread.EnabledValue() {
+		if thread, err := application.Threads.Load(workspace.ThreadID); err == nil {
+			for _, turn := range thread.Turns {
+				recentPrompts = append(recentPrompts, turn.UserPrompt)
+			}
+		}
+	}
 	application.Renderer = render.NewAgent(os.Stdin, os.Stdout, os.Stderr, color, render.AgentMeta{
 		Host:             workspace.Host,
+		ReadOnly:         application.Runtime.ReadOnly,
 		CWD:              workspace.CWD,
 		Provider:         application.Runtime.ProviderName,
 		Model:            application.Runtime.Model,
@@ -318,6 +328,18 @@ func agentRunnerCommand(flags *rootFlags, workspace agent.Workspace, welcomeBack
 		return "", nil, err
 	}
 	args := []string{"agent", "__agent-runner", "--workspace", workspace.Key, "--thread", workspace.ThreadID}
+	return executable, appendAgentFlags(args, flags, welcomeBack), nil
+}
+func appendAgentFlags(args []string, flags *rootFlags, welcomeBack bool) []string {
+	if flags.readOnly {
+		args = append(args, "--read-only")
+	}
+	if flags.plan {
+		args = append(args, "--plan")
+	}
+	if flags.noContext {
+		args = append(args, "--no-context")
+	}
 	if strings.TrimSpace(flags.provider) != "" {
 		args = append(args, "--provider", flags.provider)
 	}
@@ -336,7 +358,7 @@ func agentRunnerCommand(flags *rootFlags, workspace agent.Workspace, welcomeBack
 	if welcomeBack {
 		args = append(args, "--welcome-back")
 	}
-	return executable, args, nil
+	return args
 }
 
 func resolveWorkspace(store agent.Store, id string) (agent.Workspace, error) {
@@ -380,44 +402,6 @@ func mergeWorkspaceDefaults(existing, generated agent.Workspace) agent.Workspace
 		existing.State = generated.State
 	}
 	return existing
-}
-
-func recentAgentPrompts(store sessions.Store) []string {
-	records, err := store.List()
-	if err != nil || len(records) == 0 {
-		return nil
-	}
-	prompts := make([]string, 0, 4)
-	seen := map[string]struct{}{}
-	for _, record := range records {
-		prompt := strings.TrimSpace(lastPromptLine(record.Prompt))
-		if prompt == "" {
-			continue
-		}
-		if _, ok := seen[prompt]; ok {
-			continue
-		}
-		seen[prompt] = struct{}{}
-		prompts = append(prompts, prompt)
-		if len(prompts) == 4 {
-			break
-		}
-	}
-	return prompts
-}
-
-func lastPromptLine(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	lines := strings.Split(value, "\n")
-	for idx := len(lines) - 1; idx >= 0; idx-- {
-		if trimmed := strings.TrimSpace(lines[idx]); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }
 
 func isRecoverableAgentAttachError(err error) bool {

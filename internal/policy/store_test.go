@@ -28,7 +28,7 @@ printf "IPv6: %s\n" "${v6:-unavailable}"
 	}
 }
 
-func TestEvaluateUsesNormalizedAllowRule(t *testing.T) {
+func TestAllowRequiresExactCommand(t *testing.T) {
 	store := Store{Path: filepath.Join(t.TempDir(), "policy.json")}
 	allowSource := core.Action{
 		Type:    core.ActionRunShell,
@@ -49,8 +49,18 @@ printf "IPv4: %s\n" "${v4:-unavailable}"
 	if err != nil {
 		t.Fatalf("Evaluate() error = %v", err)
 	}
-	if !match.Matched || match.Decision != DecisionAllow {
-		t.Fatalf("expected allow match, got %#v", match)
+	if match.Matched {
+		t.Fatal("different commands inherited the same approval")
+	}
+	match, err = store.Evaluate(allowSource)
+	if err != nil || !match.Matched || match.Decision != DecisionAllow {
+		t.Fatalf("exact replay failed: %v %v", match, err)
+	}
+}
+func TestLegacyInspectionCannotAuthorizeRedirect(t *testing.T) {
+	rule := Rule{Kind: RuleCommandPrefix, Value: "cmd=pwd", Decision: DecisionAllow}
+	if matchesRule(rule, core.Action{Type: core.ActionRunShell, Command: "pwd > file"}) {
+		t.Fatal("legacy approval expanded to a write")
 	}
 }
 

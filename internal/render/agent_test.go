@@ -3,6 +3,7 @@ package render
 import (
 	"bufio"
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -148,7 +149,7 @@ func TestDrawLockedPlacesCursorAtWrappedPromptTail(t *testing.T) {
 	output := renderer.Out.(*bytes.Buffer).String()
 	renderer.mu.Unlock()
 
-	if !strings.HasSuffix(output, "\033[22;13H\033[?25h") {
+	if !strings.HasSuffix(output, "\033[22;4H\033[?25h") {
 		t.Fatalf("expected wrapped prompt cursor at tail, got %q", output)
 	}
 }
@@ -368,15 +369,6 @@ func TestRenderPromptValueStripsControlAndEscapeSequences(t *testing.T) {
 	}
 }
 
-func TestRenderPromptValueStripsCaretControlLeakNotation(t *testing.T) {
-	value := "abc^P^N^R^[[A^[[Bdef"
-	got := renderPromptValue(value)
-
-	if got != "abcdef" {
-		t.Fatalf("expected leaked caret notation removed, got %q", got)
-	}
-}
-
 func TestInsertTextLockedStripsControlAndEscapeSequences(t *testing.T) {
 	renderer := newTestAgentRenderer()
 	renderer.mu.Lock()
@@ -388,42 +380,21 @@ func TestInsertTextLockedStripsControlAndEscapeSequences(t *testing.T) {
 	}
 }
 
-func TestInsertTextLockedStripsCaretControlLeakNotation(t *testing.T) {
-	renderer := newTestAgentRenderer()
-	renderer.mu.Lock()
-	renderer.insertTextLocked("abc^P^N^R^[[A^[[Bdef")
-	renderer.mu.Unlock()
-
-	if string(renderer.composer) != "abcdef" {
-		t.Fatalf("expected leaked caret notation removed from composer, got %q", string(renderer.composer))
+func TestLiteralCaretsSurviveTypingPasteAndBlocker(t *testing.T) {
+	const input = "grep '^ERROR' ^P^N^R^[[A^[[B"
+	r := newTestAgentRenderer()
+	r.blocker = &blockerState{focus: blockerFocusInput}
+	for _, ch := range input {
+		r.insertRuneLocked(ch)
+		r.handleBlockerKeyLocked(keyPress{Kind: keyPrintable, Rune: ch})
 	}
-}
-
-func TestInsertRuneLockedStripsIncrementalCaretControlLeakNotation(t *testing.T) {
-	renderer := newTestAgentRenderer()
-	renderer.mu.Lock()
-	for _, ch := range "abc^P^N^R^[[A^[[Bdef" {
-		renderer.insertRuneLocked(ch)
+	if string(r.composer) != input || string(r.blocker.answer) != input || renderPromptValue(input) != input {
+		t.Fatal("changed literal caret notation")
 	}
-	renderer.mu.Unlock()
-
-	if string(renderer.composer) != "abcdef" {
-		t.Fatalf("expected incremental leaked caret notation removed from composer, got %q", string(renderer.composer))
-	}
-}
-
-func TestHandleBlockerKeyLockedStripsIncrementalCaretControlLeakNotation(t *testing.T) {
-	renderer := newTestAgentRenderer()
-	renderer.mu.Lock()
-	renderer.blocker = &blockerState{focus: blockerFocusInput}
-	for _, ch := range "abc^P^N^R^[[A^[[Bdef" {
-		renderer.handleBlockerKeyLocked(keyPress{Kind: keyPrintable, Rune: ch})
-	}
-	got := string(renderer.blocker.answer)
-	renderer.mu.Unlock()
-
-	if got != "abcdef" {
-		t.Fatalf("expected incremental leaked caret notation removed from blocker answer, got %q", got)
+	r.resetComposerLocked()
+	r.insertTextLocked(input)
+	if string(r.composer) != input {
+		t.Fatal("changed pasted regex")
 	}
 }
 
@@ -564,7 +535,7 @@ func TestSlashMenuModelOpensModelOverlay(t *testing.T) {
 	}
 }
 
-func TestSlashMenuSecretToggleSubmitsHiddenByDefault(t *testing.T) {
+func TestSlashMenuSecretToggleOffersVisibleWhenHidden(t *testing.T) {
 	renderer := newTestAgentRenderer()
 	renderer.BeginRawTestPrompt()
 
@@ -573,10 +544,10 @@ func TestSlashMenuSecretToggleSubmitsHiddenByDefault(t *testing.T) {
 	renderer.handleKey(keyPress{Kind: keyPrintable, Rune: 'e'})
 
 	commands := renderer.filteredSlashCommandsLockedForTest()
-	if len(commands) == 0 || commands[0].Execute != "/secret hidden" {
+	if len(commands) == 0 || commands[0].Execute != "/secret visible" {
 		t.Fatalf("unexpected filtered commands %#v", commands)
 	}
-	if submitted, done := renderer.handleKey(keyPress{Kind: keyEnter}); !done || submitted != "/secret hidden" {
+	if submitted, done := renderer.handleKey(keyPress{Kind: keyEnter}); !done || submitted != "/secret visible" {
 		t.Fatalf("expected secret toggle command, got %q %t", submitted, done)
 	}
 }
@@ -1060,8 +1031,9 @@ func TestBlockerPanelFollowUpCapturesClarification(t *testing.T) {
 	}
 }
 
-func TestBlockerPanelShowsSecretInputByDefault(t *testing.T) {
+func TestBlockerPanelShowsSecretOnlyWhenRequested(t *testing.T) {
 	renderer := newTestAgentRenderer()
+	renderer.SetSecretVisibility(true)
 	renderer.BeginRawTestPrompt()
 	renderer.mu.Lock()
 	renderer.overlay = overlayBlocker
@@ -1145,8 +1117,8 @@ func TestBracketedPasteStaysInComposerUntilExplicitSubmit(t *testing.T) {
 	if composer != "first line\nsecond line" {
 		t.Fatalf("expected multiline composer, got %q", composer)
 	}
-	if !containsString(promptLine, "first line\\nsecond line") {
-		t.Fatalf("expected escaped newline preview, got %q", promptLine)
+	if !containsString(promptLine, "first line\n  second line") {
+		t.Fatalf("expected multiline preview, got %q", promptLine)
 	}
 
 	if submitted, done := renderer.handleKey(keyPress{Kind: keyEnter}); !done || submitted != "first line\nsecond line" {
@@ -1184,8 +1156,8 @@ func TestBlockerPanelAcceptsBracketedPasteWithoutSubmitting(t *testing.T) {
 	if value != "alpha\nbeta" {
 		t.Fatalf("expected multiline blocker value, got %q", value)
 	}
-	if !containsString(promptLine, "alpha\\nbeta") {
-		t.Fatalf("expected escaped newline preview, got %q", promptLine)
+	if !containsString(promptLine, "alpha\n  beta") {
+		t.Fatalf("expected multiline preview, got %q", promptLine)
 	}
 
 	if submitted, done := renderer.handleKey(keyPress{Kind: keyEnter}); !done || submitted != "alpha\nbeta" {
@@ -1220,6 +1192,7 @@ func TestPromptLinesClipOldestTextAfterThreeLines(t *testing.T) {
 	renderer.BeginRawTestPrompt()
 	renderer.mu.Lock()
 	renderer.composer = []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	renderer.cursor = len(renderer.composer)
 	lines := renderer.promptLinesLocked(14)
 	renderer.mu.Unlock()
 
@@ -1230,7 +1203,7 @@ func TestPromptLinesClipOldestTextAfterThreeLines(t *testing.T) {
 	if containsString(joined, "abc") {
 		t.Fatalf("expected oldest text to be clipped from the left, got %q", joined)
 	}
-	if !strings.HasSuffix(lines[2], "OPQRSTUVWXYZ") {
+	if !strings.HasSuffix(lines[2], "WXYZ") {
 		t.Fatalf("expected newest text to remain visible, got %#v", lines)
 	}
 }
@@ -1289,4 +1262,114 @@ func containsAtAnyIndex(value, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestEditAtCaret(t *testing.T) {
+	r := newTestAgentRenderer()
+	r.In = bufio.NewReader(strings.NewReader("a界b\x1b[Dç\x7f\x1b[200~X\x1b[201~\r"))
+	for {
+		key, err := r.readKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, done := r.handleKey(key); done {
+			if got != "a界Xb" {
+				t.Fatalf("submitted %q", got)
+			}
+			break
+		}
+	}
+}
+func TestSecretNeverEntersTranscript(t *testing.T) {
+	r := newTestAgentRenderer()
+	if r.SecretVisibility() != "hidden" {
+		t.Error("secret shown by default")
+	}
+	r.SetSecretVisibility(true)
+	if got := r.transcriptValue(core.Action{InputKind: core.InputSecret}, "test-value"); got != "[secret]" {
+		t.Fatalf("transcript contains %q", got)
+	}
+}
+func TestSlashArgumentCompletion(t *testing.T) {
+	r := newTestAgentRenderer()
+	r.handleKey(keyPress{Kind: keyPaste, Text: "/watch"})
+	if _, done := r.handleKey(keyPress{Kind: keyEnter}); done || string(r.composer) != "/watch " {
+		t.Fatal("expected editable command")
+	}
+	r.handleKey(keyPress{Kind: keyPaste, Text: "nginx"})
+	if got, done := r.handleKey(keyPress{Kind: keyEnter}); !done || got != "/watch nginx" {
+		t.Fatalf("submitted %q", got)
+	}
+}
+
+func TestHistoryFilterPreservesDraftAndRecallsWithoutSubmitting(t *testing.T) {
+	r := newTestAgentRenderer()
+	r.promptHistory = []string{"check nginx", "check disk"}
+	r.handleKey(keyPress{Kind: keyPaste, Text: "draft"})
+	r.handleKey(keyPress{Kind: keyHistory})
+	r.handleKey(keyPress{Kind: keyPaste, Text: "missing"})
+	r.handleKey(keyPress{Kind: keyEscape})
+	if string(r.composer) != "draft" || r.overlay != overlayNone {
+		t.Fatal("lost draft")
+	}
+	r.handleKey(keyPress{Kind: keyHistory})
+	r.handleKey(keyPress{Kind: keyPaste, Text: "NGINX"})
+	if _, done := r.handleKey(keyPress{Kind: keyEnter}); done || string(r.composer) != "check nginx" {
+		t.Fatal("history recall failed")
+	}
+}
+
+func TestCursorFollowsWrappedUnicodeDraft(t *testing.T) {
+	r := newTestAgentRenderer()
+	r.insertTextLocked("界a\nsecond\nthird\nfourth")
+	r.cursor = 1
+	lines, row, col := r.promptLayoutLocked(12)
+	if lines[0] != "> 界a" || row != 0 || col != 5 {
+		t.Fatalf("%q %d %d", lines, row, col)
+	}
+	r.cursor = len(r.composer)
+	lines, row, col = r.promptLayoutLocked(12)
+	if len(lines) != 3 || lines[2] != "  fourth" || row != 2 || col != 9 {
+		t.Fatalf("%q %d %d", lines, row, col)
+	}
+}
+
+func TestFramedTaskCannotApproveOrAnswerBlocker(t *testing.T) {
+	r := newTestAgentRenderer()
+	// Base64 for "YES", deliberately a valid high-risk confirmation.
+	r.In = bufio.NewReader(strings.NewReader("\x1b[202~WUVT\x1b[201~"))
+	key, err := r.readKey()
+	if err != nil || key.Kind != keyInitialPrompt || key.Text != "YES" || r.In.Buffered() != 0 {
+		t.Fatalf("%+v %v", key, err)
+	}
+	r.overlay = overlayApprovalDecision
+	r.approvalDecision = &approvalDecisionState{}
+	if _, done := r.handleKey(key); done || r.approvalDecision.done {
+		t.Fatal("accepted approval")
+	}
+	r.overlay = overlayBlocker
+	r.blocker = &blockerState{action: core.Action{InputKind: core.InputSecret}}
+	if _, done := r.handleKey(key); done || len(r.blocker.answer) > 0 {
+		t.Fatal("answered secret request")
+	}
+	r.overlay = overlayNone
+	if got, done := r.handleKey(key); !done || got != "YES" {
+		t.Fatal("main composer did not accept task")
+	}
+}
+
+func TestSplitEscapePaste(t *testing.T) {
+	in, out, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	defer out.Close()
+	r := NewAgent(in, discardWriter{}, discardWriter{}, "never", AgentMeta{})
+	_, _ = out.WriteString("\x1b[2")
+	go func() { time.Sleep(5 * time.Millisecond); _, _ = out.WriteString("00~first\nsecond\x1b[201~") }()
+	key, err := r.readKey()
+	if err != nil || key.Kind != keyPaste || key.Text != "first\nsecond" {
+		t.Fatalf("%+v %v", key, err)
+	}
 }

@@ -265,10 +265,10 @@ type fakeWebSearchProvider struct {
 }
 
 type fakeOpsStarter struct {
-	watcherQuery  string
-	recoveryGoal  string
-	executable    string
-	watcherResult OpsLaunchResult
+	watcherQuery   string
+	recoveryGoal   string
+	executable     string
+	watcherResult  OpsLaunchResult
 	recoveryResult OpsLaunchResult
 }
 
@@ -371,5 +371,32 @@ func TestExecuteStartRecoveryUsesOpsRuntime(t *testing.T) {
 	}
 	if !strings.Contains(result.Summary, "started recovery") {
 		t.Fatalf("expected recovery summary, got %#v", result)
+	}
+}
+
+func TestReadOnlyBlocksWritesBeforeDispatch(t *testing.T) {
+	e := testExecutor(t)
+	for _, a := range []core.Action{
+		{Type: core.ActionRunShell, Command: "pwd > should-not-exist"},
+		{Type: core.ActionRunShell, Command: "pwd", Detach: true},
+		{Type: core.ActionFinish, OutputContent: "fixture"},
+		{Type: core.ActionCheckpoint, Path: "fixture"},
+	} {
+		got, err := e.Execute(context.Background(), a, true)
+		if err != nil || !got.Skipped || got.Summary != "blocked by read-only mode" {
+			t.Fatalf("%+v %v", got, err)
+		}
+	}
+}
+
+func TestLongStreamLineIsBoundedAndDoesNotLeakFragments(t *testing.T) {
+	e := testExecutor(t)
+	data := "token=" + strings.Repeat("x", 100000) + "\nnext\n"
+	buf := &cappedBuffer{limit: 512}
+	var lines []string
+	reads := 0
+	err := e.captureStream(buf, strings.NewReader(data), "test", core.ActionOutputStdout, func(chunk core.ActionOutputChunk) { lines = append(lines, chunk.Text) }, func() { reads++ })
+	if err != nil || reads < 2 || len(buf.String()) != 512 || len(lines) != 2 || strings.Contains(lines[0], "xxx") || lines[1] != "next" {
+		t.Fatalf("reads=%d chunks=%d err=%v", reads, len(lines), err)
 	}
 }
